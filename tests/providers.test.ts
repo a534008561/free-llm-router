@@ -2453,3 +2453,195 @@ test('🔴 IDE 版本必须是 genieVersion（不是 VS Code 基底 version）',
   const parts = ua.match(/\d+\.\d+\.\d+/g) ?? []
   assert.equal(new Set(parts).size, 1, `国际版 UA 三段必须同值，实际：${ua}`)
 })
+
+// ─────────────── Raccoon 的 IAM 确认自愈（「账号老是失效」的真因） ───────────────
+
+test('🔴 Raccoon：400 IAM_CONFIRM_REQUIRED 必须自动确认并重试，不是「凭据失效」', async () => {
+  // ## 线上实测（2026-11-27）：用户报「Raccoon 账号老是失效」
+  //
+  // 症状：面板上一切正常（未停用、未冷却、`expiresAt` 还有 19 天），
+  // 但**所有**业务请求都回：
+  //   HTTP 400 {"biz_code":"IAM_CONFIRM_REQUIRED","code":200901,
+  //             "message":"iam_confirm_required"}
+  //
+  // ⚠️ 关键判据 —— 这**不是**凭据过期。我用同一端点做了三组对照：
+  //
+  // | 请求 | 结果 |
+  // |---|---|
+  // | 真实 access_token | **400** `IAM_CONFIRM_REQUIRED` (200901) |
+  // | 明显伪造的 token | **401** `AUTH_AUTHORIZATION_VERIFY_FAILED` (200003) |
+  // | 空 token | **401** `AUTH_ACCESS_TOKEN_MISSING` (200001) |
+  //
+  // ⇒ token 本身有效，只是这个 IAM 会话需要一次「确认」动作。
+  //   所以**续期 / 重新登录 / 换号全都治不好** —— 这才是它反复出现、
+  //   每次都被误判成「凭据又失效了」的原因。
+  //
+  // 解法：`POST /api/web/auth/v1/iam/confirm`（body `{}`）→ `{"code":0}`。
+  // 实测调用后**同一个 token 立刻恢复**：余额查询 400→200 并返回真实积分，
+  // 对话也恢复正常。故必须**自动**做，而不是让用户去查文档。
+  const src = readFileSync('src/providers/raccoon.ts', 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '')
+
+  // ① 端点常量必须存在且是 POST 目标
+  assert.ok(/RACCOON_IAM_CONFIRM_PATH\s*=\s*'\/api\/web\/auth\/v1\/iam\/confirm'/.test(src),
+    '应有 IAM 确认端点常量（实测该路径存在；GET 会 404，必须 POST）')
+  assert.ok(/RACCOON_IAM_CONFIRM_CODE\s*=\s*200901/.test(src),
+    '应记录上游数字码 200901')
+  assert.ok(/RACCOON_IAM_CONFIRM_BIZ_CODE\s*=\s*'IAM_CONFIRM_REQUIRED'/.test(src),
+    '应记录上游业务码 IAM_CONFIRM_REQUIRED')
+
+  // ② 信封必须保留 biz_code（否则判据只能靠数字码，服务端改码就失效）
+  assert.ok(/bizCode\s*:\s*string/.test(src), '信封类型应含 bizCode')
+  assert.ok(/record\.biz_code/.test(src), 'parseEnvelope 应读取 biz_code')
+
+  // ③ **两条路径**都要自愈：通用请求 + 对话（对话不经过通用请求，自己发 fetch）
+  const onceIdx = src.indexOf('async function raccoonRequestOnce')
+  const reqIdx = src.indexOf('async function raccoonRequest(')
+  assert.ok(reqIdx > 0 && onceIdx > reqIdx, '应有「自愈层 + 单次请求」两段结构')
+  const healBlock = src.slice(reqIdx, onceIdx)
+  assert.ok(/isIamConfirmRequired\(envelope\)/.test(healBlock), '通用请求层应判定 IAM 确认')
+  assert.ok(/await confirmRaccoonIam\(/.test(healBlock), '通用请求层应执行确认')
+  assert.ok(/raccoonRequestOnce\(credential, path, init, signal\)/.test(healBlock),
+    '⚠️ 确认后必须**重发**原请求（确认只改服务端会话状态，token 不变）')
+
+  // ⚠️ 取 `chat` 函数体时**不能用注释分隔符当终点** —— 上面的 strip 已把
+  // 行注释去掉，`// ── 余额` 根本不存在 ⇒ `indexOf` 返回 -1 ⇒ 窗口取到
+  // **文件末尾**，把 `looksLikeIamConfirm` 的**定义**也包了进去，
+  // 于是断言永远为真（假通过，我实测发现了）。
+  //
+  // ⇒ 用「函数体结束」定位：从函数头向后，找第一个顶格（列 0）的 `}`。
+  const chatIdx = src.indexOf('async function chat(')
+  assert.ok(chatIdx > 0, '应有 chat 函数')
+  const chatEnd = src.indexOf('\n}', chatIdx)
+  assert.ok(chatEnd > chatIdx, 'chat 函数应有收尾')
+  const chatBlock = src.slice(chatIdx, chatEnd)
+  assert.ok(/looksLikeIamConfirm\(/.test(chatBlock),
+    '⚠️ 对话路径必须**单独**判一次 IAM 确认 —— 它不经通用请求层，漏了就成为唯一还坏着的端点')
+
+  // ④ 只重试一次：确认后仍失败就如实报错，不做无限循环
+  //
+  // ⚠️ 统计必须**排除函数定义行**（`async function raccoonRequestOnce(`），
+  // 否则「定义 + 一次调用」会数成 2，断言永远红 —— 我第一版就踩了这个。
+  const retryCalls = (healBlock.match(/return await raccoonRequestOnce\s*\(/g) ?? []).length
+  assert.equal(retryCalls, 1, '⚠️ 确认后只重试一次（无限重试会放大上游压力并埋掉真因）')
+  // 且**不得**出现递归调用自身（那会绕过单次重试的上限）
+  assert.ok(!/return await raccoonRequest\(/.test(healBlock),
+    '⚠️ 自愈层不得递归调用自身（应调 raccoonRequestOnce）')
+})
+
+test('⚠️ IAM 确认失败不得抛出，要让**重发的业务请求**决定最终错误', () => {
+  // 确认只是「顺手自愈」的一步。若它抛错，调用方拿到的是「确认失败」这种
+  // 没信息量的错误，而**丢掉**了业务请求的真实答复 —— 后者才有诊断价值
+  //（比如确认后仍 400，说明是账号级真故障，如需网页端完成协议）。
+  const src = readFileSync('src/providers/raccoon.ts', 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '')
+  const i = src.indexOf('async function confirmRaccoonIam')
+  assert.ok(i > 0, '应有 confirmRaccoonIam')
+  const body = src.slice(i, src.indexOf('\n}', src.indexOf('catch', i)) + 2)
+  assert.ok(/catch\s*\(/.test(body), '⚠️ 确认失败必须被 catch 住')
+  assert.ok(!/throw /.test(body), '⚠️ 确认失败不得抛出（否则真实业务错误被掩盖）')
+})
+
+test('🔴 Raccoon IAM 自愈的**端到端**行为（真实执行，非文本断言）', async () => {
+  // 上面那条是源码断言（快，但只能证明「代码长得对」）。
+  // 这条**真的跑一遍**：用假 fetch 复现上游两种响应，验证
+  //   ① 首个业务请求回 400 IAM_CONFIRM_REQUIRED；
+  //   ② 代码自动 POST /iam/confirm；
+  //   ③ 随后**重发**业务请求并成功拿到数据。
+  //
+  // ⚠️ 为什么非要有这条：`raccoonProvider.balance` 会走 `raccoonRequest`，
+  // 而自愈逻辑藏在那一层。只做文本断言的话，「自愈被挪到别处」「重发漏了
+  // 返回值」这类改动都可能表面正确、实际不工作。
+  const calls: Array<{ url: string; method: string }> = []
+  const realFetch = globalThis.fetch
+  // @ts-expect-error 测试桩：只为记录调用顺序与模拟上游
+  globalThis.fetch = async (url: unknown, init: { method?: string } | undefined) => {
+    const u = String(url)
+    calls.push({ url: u, method: init?.method ?? 'GET' })
+    if (u.includes('/iam/confirm')) {
+      return new Response(JSON.stringify({ code: 0, message: 'success' }), { status: 200 })
+    }
+    const confirmed = calls.some((c) => c.url.includes('/iam/confirm'))
+    if (!confirmed) {
+      return new Response(JSON.stringify({
+        biz_code: 'IAM_CONFIRM_REQUIRED',
+        // ⚠️ 这里必须写字面量：上面 `const { RACCOON_IAM_CONFIRM_CODE } = await import(...)`
+        // 在本函数**后面**才执行，桩函数里引用它会命中 TDZ 直接抛
+        // `is not defined`（我第一版就这么错的）。
+        code: 200901,
+        message: 'iam_confirm_required',
+        details: 'IAM confirmation required',
+      }), { status: 400 })
+    }
+    return new Response(JSON.stringify({
+      biz_code: 'OK', code: 0, message: 'success',
+      data: { available_points: 2854 },
+    }), { status: 200 })
+  }
+  try {
+    const { raccoonProvider, RACCOON_IAM_CONFIRM_CODE } = await import('../src/providers/raccoon.ts')
+    // `parseCredential` 不在顶层导出，走 provider 上挂的那份（同一实现）
+    const cred = raccoonProvider.parseCredential({
+      access_token: 'eyJhbGciOiJI.eyJpc3MiOiJ4aWFvaHVhbnhpb25nLmNvbS9pYW0iLCJzdWIiOiJwdS0xIn0.sig',
+      refresh_token: '',
+      user_id: 'pu-test',
+    })
+    const bal = await raccoonProvider.balance(cred, AbortSignal.timeout(5_000))
+    assert.equal(bal.total, 2854, '确认后应拿到真实余额（证明重发成功）')
+    assert.ok(
+      calls.some((c) => c.url.includes('/iam/confirm') && c.method === 'POST'),
+      '⚠️ 必须自动 POST /api/web/auth/v1/iam/confirm（GET 会 404）',
+    )
+    assert.equal(
+      calls.filter((c) => c.url.includes('/points/v1/balance')).length, 2,
+      '⚠️ 确认后必须**重发**原业务请求',
+    )
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('🔴 Gemini 的 VALIDATION_REQUIRED 不得被判为「可换号重试」', () => {
+  // 线上实测（2026-11-27）：
+  //   `403 [VALIDATION_REQUIRED / PERMISSION_DENIED] Verify your account to continue.`
+  //
+  // 这是 Google 要求**账号本人**去网页完成验证 —— 换号无用（只有那一个号）、
+  // 重试永远同一结果、续期也无效。若判成「可重试」，网关会做无意义的换号循环，
+  // 并把真实原因埋进噪音里。
+  //
+  // ⚠️ 与 `SUBSCRIPTION_REQUIRED` / `quota` 必须**分开**：那些换号是有效的
+  //（别的账号可能还有额度）。这两类混为一谈会得出相反的错误处置。
+  return import('../src/providers/gemini.ts').then((g) => {
+    const body = '{"error":{"code":403,"message":"Verify your account to continue.",'
+      + '"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED"}]}}'
+    // ⚠️ 关键：这句断言本身**无法区分「有显式排除」与「正则恰好没匹配」** ——
+    // 我实测过：把 `VALIDATION_REQUIRED` 那行排除删掉，这条仍然绿
+    // （因为原正则 `quota|subscription|…` 本来就不含它）。
+    //
+    // ⇒ 必须构造一个**同时含两类关键词**的响应体，才能证明「排除优先于包含」。
+    //   上游完全可能这样下发（`details` 里既有 VALIDATION_REQUIRED，
+    //   `message` 里又提到 quota），那时若排除写漏就会误判成可换号。
+    assert.equal(g.isGeminiRetryable(403, body), false,
+      '⚠️ VALIDATION_REQUIRED 不得可重试（换号/重试都无用）')
+    const mixed = '{"error":{"code":403,"message":"quota validation failed",'
+      + '"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED"}]}}'
+    assert.equal(g.isGeminiRetryable(403, mixed), false,
+      '⚠️ 同时含 quota 字样时仍须排除（排除必须优先于包含匹配）')
+
+    // 反向：真正值得换号的 403 仍须可重试，别把筛子开太大
+    assert.equal(g.isGeminiRetryable(403, '{"error":{"status":"SUBSCRIPTION_REQUIRED"}}'), true,
+      '⚠️ SUBSCRIPTION_REQUIRED 应仍可换号')
+    assert.equal(g.isGeminiRetryable(403, '{"error":{"message":"quota exceeded"}}'), true,
+      '⚠️ quota 应仍可换号')
+
+    // 提示必须可执行（说清「去哪验」、「续期无效」）
+    const hint = g.geminiActionableHint(body)
+    assert.ok(hint !== undefined, 'VALIDATION_REQUIRED 应给出提示')
+    assert.ok(/accounts\.google\.com/.test(hint), '⚠️ 提示里必须给出具体地址')
+    assert.ok(/续期|重新登录/.test(hint), '⚠️ 必须说清「续期/重登无效」，否则用户会白试')
+    assert.equal(g.geminiActionableHint('{"error":{"message":"quota exceeded"}}'), undefined,
+      '其它错误不应附这条提示')
+  })
+})

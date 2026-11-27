@@ -81,7 +81,7 @@ const LOBSTERAI_LOGIN_STATE_TTL_MS = 10 * 60 * 1000
  * 故会话设更长没有意义（粘回来也换不到令牌，只会得到 `invalid_grant`）。
  */
 const GEMINI_LOGIN_STATE_TTL_MS = 10 * 60 * 1000
-import type { AccountState } from './pool/state.js'
+import { isActive, type AccountState } from './pool/state.js'
 import type { ProviderModel } from './providers/types.js'
 import type { LoginCredential } from './upstream/auth.js'
 import { parseAuthDocument, parseAuthPayload } from './upstream/import.js'
@@ -201,6 +201,7 @@ import {
 import {
   buildTraeCallbackUrl,
   buildTraeLoginURL,
+  TRAE_LOCAL_CALLBACK_URL,
   exchangeTraeCallback,
   generateMachineId,
   generateDeviceId,
@@ -209,7 +210,7 @@ import {
   TRAE_LOGIN_CALLBACK_PATH,
   TRAE_LOGIN_STATE_TTL_MS,
 } from './providers/trae.js'
-import { panelAsset, securityHeaders, loginSecurityHeaders } from './panel/index.js'
+import { FAVICON_SVG, panelAsset, securityHeaders, loginSecurityHeaders } from './panel/index.js'
 
 // DO 类必须从入口导出，否则 wrangler 找不到绑定目标。
 export { AccountPoolDO, TaskRunnerDO }
@@ -1359,14 +1360,32 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     })
   }
 
-  // ── /favicon.ico：显式返回 204 ──
+  // ── /favicon.ico：返回**真正的图标**（不能是 204） ──
   //
-  // ⚠️ 浏览器对**每个**页面都会自动请求 `/favicon.ico`（无需 `<link>`）。
-  // 此前这个路径落进了下面的鉴权分支：未登录时返回 **401 JSON** ——
-  // 浏览器控制台凭空多一条错误，而这里本来就没有图标可给。
-  // 返回 204 No Content：合法、无内容、无副作用（不暴露任何信息）。
+  // 🔴 **这里返回 204 会让 `<link rel="icon">` 完全失效**（用户报障，2026-11-27）
+  //
+  // 浏览器对**每个**页面都会自动请求 `/favicon.ico`（即使已写了 `<link>`）。
+  // 原实现返回 `204 No Content` —— 那样确实「不报错」，但浏览器会把这个
+  // 204 当作「本站图标就是这个空响应」，于是**标签页图标始终空白**，
+  // 而我们写在 HTML 里的 `<link rel="icon">` 根本轮不到生效。
+  // 用户看到的就是「加了图标还是不显示图标」。
+  //
+  // ⚠️ 这个坑极隐蔽：`<link rel="icon">` 单独看完全正确、CSP 也放行了、
+  // curl 抓 HTML 也能看到该标签 —— 只有**真的用浏览器打开**才暴露，
+  // 因为决定权在浏览器那次额外请求上。
+  //
+  // ⇒ 改为返回与 `<link>` **同源同内容**的 SVG（常量集中在 panel/index.js，
+  //   两处各写一份必然漂移）。
   if (path === '/favicon.ico') {
-    return new Response(null, { status: 204, headers: securityHeaders() })
+    return new Response(FAVICON_SVG, {
+      status: 200,
+      headers: {
+        ...securityHeaders(),
+        'content-type': 'image/svg+xml; charset=utf-8',
+        // 静态资源可缓存；但别缓存太久，否则图标更新后用户看不到
+        'cache-control': 'public, max-age=86400',
+      },
+    })
   }
 
   // 老的 /panel 前缀（无尾斜杠）重定向到带斜杠，避免相对路径解析错误
@@ -1716,9 +1735,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       const state = generateTraeLoginState()
       const machineId = generateMachineId()
       const deviceId = generateDeviceId()
-      // 回调地址取**本次请求的 origin** —— 自定义域与 workers.dev 都自动正确。
+      // 🔴 **发给 TRAE 的回调地址必须是 `127.0.0.1:18080/authorize`**，
+      // **不能**是本服务的 URL（用户报障「授权页显示 TRAE 自己的网络错误」的真因）。
+      //
+      // 见 `TRAE_LOCAL_CALLBACK_URL` 的完整说明：TRAE 的 `auth_type=local`
+      // 就是「本机回调」，非回环地址在浏览器那一程会停在 TRAE 的报错页。
+      //
+      // ⚠️ 注意两者的分工：
+      // - `authCallbackUrl` → 发给 TRAE（**固定回环地址**）；
+      // - `callbackUrl` → 只写进会话载荷供诊断（用户该粘回的链接形态）。
+      const authCallbackUrl = TRAE_LOCAL_CALLBACK_URL
       const callbackUrl = buildTraeCallbackUrl(url.origin, state)
-      const authUrl = buildTraeLoginURL(machineId, deviceId, callbackUrl)
+      const authUrl = buildTraeLoginURL(machineId, deviceId, authCallbackUrl)
       const expiresAt = Date.now() + TRAE_LOGIN_STATE_TTL_MS
       // ⚠️ `expiresAt` 也存进载荷：回调回写凭证时要沿用它（否则每次回跳都会把
       // 窗口续满 —— `getLoginSession` 不回传 expires_at，见 store/db.ts:128）。
@@ -1731,6 +1759,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           machineId,
           deviceId,
           callbackUrl,
+          authCallbackUrl,
           createdAt: Date.now(),
           expiresAt,
         },
@@ -3684,7 +3713,31 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         provider: a.provider ?? LEGACY_PROVIDER,
         nickname: a.nickname,
         disabled: a.disabled,
-        reason: a.reason,
+        /**
+         * ⚠️ **`reason` 必须按「当前是否真的被惩罚」过滤后再回** ——
+         * 它是一个**自由文本附注**，历史上不会在成功时被清
+         *（`noteSuccess` / `clearCooldowns` 都漏了，已修，但**存量数据仍是脏的**）。
+         *
+         * 线上实例（2026-11-27）：一个 buddy 账号 `coolKind:''` `until:0`
+         * `fails:0`，完全健康，`reason` 却挂着 **10-17 的**
+         * `waf_blocked: Illegal API invocation from an unapproved channel`。
+         *
+         * ⇒ 直接回原值等于把一条六周前的失败原因当成**当前状态**展示，
+         * 而这会把排查引向完全错误的方向（我据此差点去改一个没坏的指纹）。
+         *
+         * 判据只用**带时间语义**的字段：`disabled` / `coolKind` / `until` /
+         * `breakerUntil` / `degradeUntil` / `fails`。任一为「当前仍在生效」
+         * 才回 `reason`；否则它必然是陈旧残留，回空串。
+         *
+         * ⚠️ 这里**不改存储**，只改呈现 —— 清理存量是写入侧的事，
+         * 而读侧必须自证，否则「已修但旧数据还在」这种状态会一直误导人。
+         */
+        reason: (a.disabled
+          || isActive(a.until, Date.now())
+          || isActive(a.breakerUntil, Date.now())
+          || isActive(a.degradeUntil, Date.now()))
+          ? a.reason
+          : '',
         credits: a.credits,
         coolKind: a.coolKind,
         until: a.until,
