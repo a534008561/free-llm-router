@@ -888,14 +888,29 @@ test('🔴 qoder 单次推理必须有**自己的超时**（只透传 signal = �
   const ms = Number(m![1]!.replaceAll('_', ''))
   // 与参考实现的 `QODER_REQUEST_TIMEOUT_MS = 30_000` 一致
   assert.equal(ms, 30_000, '应与参考实现的 30s 一致')
-  // ⚠️ **发起推理的那次 fetch** 必须用上它（不能只是定义）
+  // ⚠️ **发起推理的那次 fetch** 必须真的用上它（不能只是定义）。
+  //
+  // ## ⚠️ 2026-11-28 更正：不能用 `AbortSignal.timeout` 裸套
+  //
+  // 原断言要求 `/AbortSignal\.timeout\(INFER_TIMEOUT_MS\)/` —— 而那个写法
+  // **本身就是缺陷**：`AbortSignal.timeout` 的计时器在 `fetch` 返回之后
+  // **仍然有效**，触发时会连**响应体读取一起 abort**
+  //（实测：fetch 先返回 200，随后读 body 抛 `TimeoutError`）
+  // ⇒ 所有长于 30 秒的回答被截断（qoder 先输出思考，正文常在此之后才开始）。
+  //
+  // ⇒ 现在要求同时满足**两件事**（缺一不可）：
+  //   ① 有界：拿到响应头之前必须超时；
+  //   ② 不蔓延：拿到响应头之后必须 `stop()`，让流自由读。
   const i = src.indexOf('async function postQoderInfer')
-  const j = src.indexOf('\n}', src.indexOf('return await fetch(', i))
+  const j = src.indexOf('\n}', src.indexOf('bounded.stop()', i))
   const block = src.slice(i, j)
-  assert.ok(/AbortSignal\.timeout\(INFER_TIMEOUT_MS\)/.test(block),
-    '⚠️ 推理 fetch 必须带 AbortSignal.timeout(INFER_TIMEOUT_MS)')
-  assert.ok(/AbortSignal\.any\(\[request\.signal/.test(block),
-    '应与 request.signal 用 any 组合（客户端取消与超时都要生效）')
+  assert.ok(/boundedSignal\(request\.signal, INFER_TIMEOUT_MS\)/.test(block),
+    '⚠️ 推理 fetch 必须用 boundedSignal(INFER_TIMEOUT_MS) 建立有界信号')
+  assert.ok(/bounded\.stop\(\)/.test(block),
+    '🔴 拿到响应头后必须 stop() —— 否则超时会蔓延到流式读取期、截断长回答')
+  // ⚠️ 反向约束：不得再出现裸的 AbortSignal.timeout(INFER_TIMEOUT_MS)
+  assert.ok(!/AbortSignal\.timeout\(INFER_TIMEOUT_MS\)/.test(block),
+    '🔴 不得用裸 AbortSignal.timeout —— 那会连流一起切断')
 })
 
 test('🔴 zcode 余额：`balances: []` **不是**异常，且要认顶层无 `data` 的形态', () => {
@@ -2644,4 +2659,57 @@ test('🔴 Gemini 的 VALIDATION_REQUIRED 不得被判为「可换号重试」',
     assert.equal(g.geminiActionableHint('{"error":{"message":"quota exceeded"}}'), undefined,
       '其它错误不应附这条提示')
   })
+})
+
+// ═══════════ Qoder 的「永久排队」system prompt 陷阱（2026-11-28） ═══════════
+
+test('🔴 Qoder：DSH 的系统提示词开头会让请求进「永不推进的队列」，必须改写', () => {
+  // ## 上游行为（核实自 magpie 的逐字 bisect，非推测）
+  //
+  // Qoder（尤其 CN）会把 **system prompt 含特定 agent 自我介绍**的请求放进
+  // 一个**永不推进的队列**：`10605`、前面没有别的请求、只回 keepalive，
+  // 直到客户端放弃。
+  //
+  // 触发条件（两条，都是逐字 bisect 得出的）：
+  //   ① **整句** `You are an AI agent powered by DeepSeek Harness.`
+  //      —— ⚠️ 这正是 **DSH 的系统提示词开头**（`dsh-system-prompt` 的
+  //      `includeHarnessIdentity`，order −1000）⇒ 我们经本服务调 Qoder 时
+  //      **必然命中**。把 `powered by` 前加一个逗号就立刻正常；
+  //   ② `You are <别的 agent 名>, a/an/the/...`
+  //
+  // ⚠️ bisect 明确记录了「工具、体积、max_completion_tokens、会话头都不影响，
+  //   差异就在那 48 个字符」—— 所以这**不是**猜测，是精确的字符级判据。
+  return import('../src/providers/qoder.ts').then((m) => {
+    // ① DSH 的真实开场白必须被改掉（否则我们必然踩坑）
+    const dsh = 'You are an AI agent powered by DeepSeek Harness. You are a coding agent.'
+    const fixed = m.defuseQoderQueueTraps(dsh)
+    assert.ok(!/agent powered by/.test(fixed), '🔴 必须拆开 `agent powered by`')
+    assert.ok(fixed.includes('agent, powered by'), '应在连接词前补逗号（上游认可形态）')
+    // ⚠️ 语义不能变：原句的关键词都得还在
+    for (const w of ['You are an AI agent', 'DeepSeek Harness']) {
+      assert.ok(fixed.includes(w), `⚠️ 改写不得丢失语义：${w}`)
+    }
+
+    // ② 别的 agent 名 + 逗号描述 ⇒ 拆成两句
+    const zcode = 'You are ZCode, an interactive coding agent.'
+    assert.ok(m.defuseQoderQueueTraps(zcode).includes('You are ZCode. You are an interactive'),
+      '⚠️ `You are X, a ...` 应拆成两句')
+
+    // ③ ⚠️ Qoder 自己的名字**不该**被改写（上游对它们不过滤，多改一次多一次风险）
+    const own = 'You are Qoder, an interactive coding agent.'
+    assert.equal(m.defuseQoderQueueTraps(own), own, '⚠️ Qoder 自己的名字不得改写')
+
+    // ④ 不含陷阱的普通文本必须**逐字不变**（不能顺手改动用户的内容）
+    const plain = 'You are a helpful assistant. Answer briefly.'
+    assert.equal(m.defuseQoderQueueTraps(plain), plain, '⚠️ 无陷阱文本必须原样返回')
+    assert.equal(m.defuseQoderQueueTraps(''), '', '空串应原样返回')
+  })
+})
+
+test('🔴 Qoder 必须**实际调用**这个改写（定义了但没用等于没修）', () => {
+  // ⚠️ 这是「只修一半」的经典形态：函数写好、单测过了，但调用点漏了。
+  //    故这里直接断言 `systemText` 的构造必须经过它。
+  const src = readFileSync('src/providers/qoder.ts', 'utf8')
+  assert.ok(/const systemText = defuseQoderQueueTraps\(/.test(src),
+    '🔴 systemText 的构造必须经过 defuseQoderQueueTraps')
 })
