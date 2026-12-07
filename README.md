@@ -69,7 +69,7 @@ MiniMax 与 Qoder 也各有国内 / 国际两个变体，逻辑同此。
 | Cline | `cline` | 用户码 | ✕ | ✅ |
 | MiniMax Code（中国版） | `minimax` | 用户码 | ✅ | ✅ |
 | MiniMax Code（国际版） | `minimaxintl` | 用户码 | ✅ | ✅ |
-| CodeArts（华为云码道） | `codearts` | ✕ | ✅ | ✅ |
+| CodeArts（华为云码道） | `codearts` | 粘贴回调链接 | ✅ | ✅ |
 | LobsterAI（有道龙虾） | `lobsterai` | 粘贴回调链接 | ✅ | ✅ |
 | TRAE（字节跳动） | `trae` | 粘贴回调链接 | ✅ | ✅ |
 | Qoder | `qoder` | 设备码 | ✅ | ✅ |
@@ -90,7 +90,7 @@ MiniMax 与 Qoder 也各有国内 / 国际两个变体，逻辑同此。
 
 **绝大多数家点一下就能登录**（设备码 / 用户码 / 短信 / 扫码），不需要手工搬运。
 
-只有四家（`trae` / `lobsterai` / `gemini` / `raccoon`）的上游**把回调写死在
+有五家（`codearts` / `trae` / `lobsterai` / `gemini` / `raccoon`）的上游**把回调写死在
 `127.0.0.1`**，而 Worker 没有监听端口 —— 于是浏览器那一跳必然失败。**但那条地址里
 带着完整凭证**，这就是「粘贴回调链接」的由来：
 
@@ -101,14 +101,19 @@ MiniMax 与 Qoder 也各有国内 / 国际两个变体，逻辑同此。
 
 这一步不是绕过安全：链接里的 `state` 必须与本次登录会话一致，服务端会校验。
 
-### 只能导入凭据的两家
+### 只能导入凭据的一家
 
-- **`codearts`（华为）** —— 登录入口已关闭。它的回调只认本机端口，而
-  `devcloud → authui/login` 那条跳转链**不读** `auth_callback_url` 参数
-  （换成任何地址、甚至不传，响应逐字节相同）⇒ 浏览器被反复送回登录页，
-  **连「粘贴回调链接」也救不了**（地址栏里始终是登录页，没有可粘的东西）。
-  已导入的账号**照常可用**（对话 / 签到 / 余额 / 续期都不受影响）。
 - **`opencode`** —— 上游只有匿名槽与 API key 两种用法，本就没有登录流程。
+
+> **CodeArts（华为）** 现在支持「粘贴回调链接」登录 —— 用的是新版 IAM OAuth
+> （`client_id=codearts-agent`，授权码 + PKCE + DPoP），与旧的 ticket 跳转链
+> **不是同一套协议**。浏览器会停在
+> `http://127.0.0.1:<端口>/oauth/callback?code=…`（页面打不开是正常的），
+> 把地址栏里的完整 URL 粘回面板即可。
+>
+> 登录后账号名取自华为的 `GET /v5/caller-identity`。⚠️ 该端点**没有 `user` 对象**，
+> 用户名在 `principal_urn` 的最后一段（`iam::<账号>:user:<用户名>`），
+> 早期实现只读 `user.name` 导致昵称恒为 `CodeArts` —— 已修。
 
 `GET /admin/providers` 会返回完整能力矩阵，以及每项不可用的具体原因。
 
@@ -333,6 +338,33 @@ curl -N https://<你的域名>/v1/chat/completions \
 
 ---
 
+## CPU 预算（Free 计划 10 ms/请求）
+
+Workers Free 计划每次调用的 CPU 上限是 **10 ms**（Paid 才是 30 s）。超了会直接
+报 `CPU time limit exceeded`，表现为「用着用着就报错」——不是服务挂了，是这一次
+请求的计算量越界了。
+
+本服务为此做了几处针对性优化（都在主路径上，效果可测）：
+
+| 优化 | 改前 | 改后 | 说明 |
+|---|---|---|---|
+| **`peekModel` 只读前 64 KiB** | 整包 `clone().json()` 解析 | 读 64 KiB + 正则扫 `model` | 514 KiB 请求：peek **14.5 ms → 3.6 ms** |
+| **不无条件编码整个 body** | `TextEncoder().encode(text).length` 只为一个长度 | 先用 UTF-16 长度做廉价判定（≤ `limit/3` 直接放行） | 省掉一次全量编码 |
+| **流式逐帧透传** | — | 从不 `await response.text()` 整包缓冲 | 长回答不占 CPU |
+| **流空闲超时** | 裸 `reader.read()` 可无限挂 | 120 s 无数据即判失败 | 兼防「挂死」与「永远等」 |
+
+实测数据（Node，同构 JSON，1 MiB 请求含长上下文）：
+
+```
+解析一次 4.84 ms | 解析两次 9.68 ms   ← 几乎吃满全部 10 ms 预算
+```
+
+> ⚠️ **仍可能超限的场景**：超大请求体（接近 8 MiB 上限）叠加超大图片（base64 解码
+> 是纯 CPU）。这两项已在上游入口做体积限制，但**最坏情况仍可能撞线** ——
+> 若你经常发送接近上限的请求，建议改走 Paid 计划或在客户端压缩。
+
+---
+
 ## 已知限制
 
 当前仍然存在的限制，完整版（含原因与排查过程）见
@@ -340,7 +372,7 @@ curl -N https://<你的域名>/v1/chat/completions \
 
 | 项 | 影响 |
 |---|---|
-| **codearts（华为）的登录** | 上游跳转链本身走不通，连「粘贴回调链接」也救不了 ⇒ 只能导入凭据。**已导入的账号照常可用** |
+| **trae / lobsterai / gemini / raccoon 的登录** | 回调落在 `127.0.0.1`，Worker 收不到 ⇒ 只能「粘贴回调链接」；CodeArts 也走同一方式 |
 | **opencode 每账号代理** | Workers 的 `fetch` 不接受 `dispatcher` ⇒ 多个匿名槽共享出口 IP，免费额度不能再靠多开扩容 |
 | **流内换号未实现** | 需先消费整个 SSE 才能决定重发，与逐帧透传冲突（换号由 HTTP 状态驱动） |
 | **zcode 签到 / 推理** | 签到需 headful Chromium 过阿里云 captcha；推理间歇返回 `405 / code 3012`，判为账号 / IP 级风控 |

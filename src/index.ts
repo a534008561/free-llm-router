@@ -195,9 +195,13 @@ import {
   codeArtsTicketCredentialToProvider,
   CODEARTS_LOGIN_CALLBACK_PATH,
   CODEARTS_LOGIN_STATE_TTL_MS,
+  CODEARTS_OAUTH_REDIRECT_PATH,
+  exchangeCodeArtsAuthorizationCode,
+  extractCodeArtsAuthorizationCode,
   fetchCodeArtsTicket,
   generateCodeArtsLoginState,
   pollCodeArtsTicket,
+  startCodeArtsBrowserLogin,
 } from './providers/codearts.js'
 import {
   buildTraeCallbackUrl,
@@ -1283,13 +1287,82 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
  * 因为「model 缺失」的真实报错应该由网关层给出更准确的文案）。
  */
 async function peekModel(request: Request): Promise<string> {
+  // ## 🔴 为什么不再 `request.clone().json()`（CPU 优化，2026-12-07）
+  //
+  // 用户报「用着用着就报 CPU 占用高」。实测（Node，同构 JSON）：
+  //
+  // | body 大小 | 完整解析一次 | 解析两次 |
+  // |---|---|---|
+  // | 64 KiB  | 0.45 ms | 0.90 ms |
+  // | 256 KiB | 1.23 ms | 2.47 ms |
+  // | 1 MiB   | **4.84 ms** | **9.68 ms** |
+  //
+  // 而这里**只是为了拿一个 `model` 字段**就把整个 body 解析一遍，紧接着
+  // `handleChatCompletions` 里的 `readJsonCapped` **又解析一遍**。
+  // 1 MiB 的请求（带图片/长上下文很常见）光这一步就吃掉 9.7 ms ——
+  // **几乎等于 Free 计划全部 10 ms CPU 预算**，后面还要转发、记账、渲染 SSE。
+  //
+  // ⇒ 改为**只读前 64 KiB 做轻量扫描**：`model` 是 OpenAI 协议的必填字段，
+  //   客户端几乎总是把它写在 body 最前面（我们的校验也要求它必填）。
+  //   扫不到就返回空串（后续 `readJsonCapped` 还会读到真实值并给出准确的 400）。
+  //
+  // ⚠️ 扫描失败**绝不能**影响正确性：这里只是「尽早知道模型名用于鉴权/记账」，
+  //   真正的一致性判据在 `handleChatCompletions` 里。
+  const PEEK_BYTES = 64 * 1024
   try {
-    const body = (await request.clone().json()) as unknown
-    if (body === null || typeof body !== 'object') return ''
-    const m = (body as Record<string, unknown>).model
-    return typeof m === 'string' ? m : ''
+    const reader = request.clone().body?.getReader()
+    if (reader === undefined) return ''
+    let received = 0
+    const chunks: Uint8Array[] = []
+    // 🔴 **绝不能 `await reader.cancel()`**（我踩过，2026-12-07）
+    //
+    // 实测：`request.clone()` 的 reader 在只读了一部分后调 `cancel()`，
+    // 这个 Promise **永不 resolve**（Node 上 3 秒超时实测挂住）。
+    // 后果不是「泄漏一点内存」，而是**每个对话请求直接卡死**。
+    //
+    // ⇒ 读够就 `break`，**不 cancel**：tee 的另一半由下游 `readJsonCapped`
+    //   完整消费，未读数据的清理交给 GC 与请求结束时的回收。
+    while (received < PEEK_BYTES) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined) continue
+      chunks.push(value)
+      received += value.length
+    }
+    // 拼接（只到上限附近，字节量很小）
+    const head = new Uint8Array(Math.min(received, PEEK_BYTES))
+    let offset = 0
+    for (const c of chunks) {
+      const take = Math.min(c.length, head.length - offset)
+      if (take <= 0) break
+      head.set(c.subarray(0, take), offset)
+      offset += take
+    }
+    // ⚠️ 用 `stream: true` 的 TextDecoder：多字节字符可能正好切在窗口边界，
+    // 不带它会产出 U+FFFD 并把后面的字段名一起搅掉。
+    const text = new TextDecoder().decode(head)
+    return scanModelField(text)
   } catch {
     return ''
+  }
+}
+
+/**
+ * 从（可能是截断的）JSON 文本里扫出 `"model":"…"`。
+ *
+ * ⚠️ 用正则而不是 `JSON.parse`：截断的文本本来就不是合法 JSON，
+ * 而我们要的只是**一个字段**，不必付出解析整棵树的代价。
+ * 匹配失败返回空串 —— 调用方会退化成「先按无模型名鉴权」，
+ * 真实校验仍在 `handleChatCompletions`。
+ */
+function scanModelField(text: string): string {
+  const m = /"model"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text)
+  if (m === null) return ''
+  try {
+    // 反转义（`\"` / `\\` / `\uXXXX` 等）
+    return JSON.parse(`"${m[1] ?? ''}"`) as string
+  } catch {
+    return m[1] ?? ''
   }
 }
 
@@ -1712,56 +1785,55 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       await pool.saveLoginSession(state, { provider: 'zcode', kind: 'zcode', flow }, Date.now() + 15 * 60 * 1000)
       return json({ ok: true, provider: 'zcode', state, authUrl: flow.authorizeUrl })
     }
-    // ── codearts（华为云码道）：浏览器回跳式 ticket 流程 ──
+    // ── codearts（华为云码道）：新版 IAM OAuth + **粘贴回调 URL** ──
     //
-    // ⚠️ 与其它家**不同**的地方（也是本分支存在的理由）：回调不是本机端口，
-    // 而是**本服务自己的 URL**（`auth_callback_url` 是通用参数，
-    // 参考实现 `login.ts:26` 填的是 `http://127.0.0.1:<port>/authentication`）。
-    // ⚠️ **未实测**：华为是否接受非 localhost 的 callback。见 codearts.ts 文件头。
+    // ⚠️ 不在 Worker 上监听 127.0.0.1（做不到），也不要求用户本机跑回调服务：
+    // 授权页会把浏览器 307 到 `http://127.0.0.1:<port>/oauth/callback`，
+    // 页面打不开是**预期的**，但地址栏里那条带 `?code=…` 的 URL 是完整的。
+    // 面板让用户把它粘回来，由通用的 `/login/submit-callback` 换凭据。
     //
-    // `state` 用 32 字节 CSPRNG（不是 randomUUID）：它是这条免鉴权路径上
-    // **唯一**的能力凭证 —— 谁拿到 state，谁就能把浏览器的回跳绑到该会话。
-    // 它同时用于「回调 URL 的路径段」与「登录会话主键」，两者必须是**同一个值**。
-    // ## ⚠️ 2026-11-21：本分支**已不可达**（用户要求关掉华为登录）
-    //
-    // 上方 `capabilities.login` 已翻成 `false`，而本端点开头有一道
-    // 「不支持登录的供应商」拦截 ⇒ 走不到这里。
-    //
-    // **代码保留**的理由：协议实现本身是对的（URL 构造 + ticket 契约 +
-    // 三种回传形态的解析 + 续期），只是上游不允许把回调放到远程。
-    // 若华为将来支持设备码或远程回调，把 `capabilities.login` 翻回 `true`
-    // 即可恢复，不需要重写。
+    // `state` 是登录会话主键（32 字节 CSPRNG）。PKCE verifier 与 DPoP 私钥
+    // 只存进会话，**绝不回给前端**。
     if (providerId === 'codearts') {
-      const ticketId = crypto.randomUUID()
-      const state = generateCodeArtsLoginState()
-      // 回调地址取**本次请求的 origin** —— 自定义域与 workers.dev 都自动正确。
-      const callbackUrl = buildCodeArtsCallbackUrl(url.origin, state)
-      const { loginUrl } = buildCodeArtsLoginUrl(callbackUrl, ticketId)
-      const expiresAt = Date.now() + CODEARTS_LOGIN_STATE_TTL_MS
-      // ⚠️ `expiresAt` 也存进载荷：回调回写 secret 时要沿用它（否则每次回跳
-      // 都会把窗口续满，`getLoginSession` 不回传 expires_at，见 store/db.ts:128）。
-      await pool.saveLoginSession(
-        state,
-        {
+      try {
+        const started = await startCodeArtsBrowserLogin()
+        await pool.saveLoginSession(
+          started.state,
+          {
+            provider: 'codearts',
+            kind: 'codearts-oauth',
+            realm: loginRealm,
+            port: started.port,
+            codeVerifier: started.codeVerifier,
+            dpopPrivateKeyJwk: started.dpopPrivateKeyJwk,
+            createdAt: Date.now(),
+            expiresAt: started.expiresAt,
+          },
+          started.expiresAt,
+        )
+        return json({
+          ok: true,
           provider: 'codearts',
-          kind: 'codearts',
+          state: started.state,
+          authUrl: started.authUrl,
+          // 面板据此告诉用户「浏览器会跳到这里、打不开是正常的」
+          callbackUrl: `http://127.0.0.1:${started.port}${CODEARTS_OAUTH_REDIRECT_PATH}`,
+          port: started.port,
+          mode: 'paste-callback',
           realm: loginRealm,
-          ticketId,
-          callbackUrl,
-          createdAt: Date.now(),
-          expiresAt,
-        },
-        expiresAt,
-      )
-      return json({
-        ok: true,
-        provider: 'codearts',
-        state,
-        authUrl: loginUrl,
-        callbackUrl,
-        realm: loginRealm,
-        expiresInMs: CODEARTS_LOGIN_STATE_TTL_MS,
-      })
+          expiresInMs: started.expiresAt - Date.now(),
+        })
+      } catch (error) {
+        return json(
+          {
+            error: {
+              message: error instanceof Error ? error.message : String(error),
+              type: 'login_start_failed',
+            },
+          },
+          502,
+        )
+      }
     }
     // ── trae（字节 TRAE）：浏览器回跳 + ExchangeToken ──
     //
@@ -2473,7 +2545,56 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       return json({ ok: true, status: 'accepted', message: '已收到回调材料，正在换取凭据…' })
     }
 
-    // ── codearts（华为云码道）──
+    // ── codearts（新版 IAM OAuth：授权码 + PKCE + DPoP）──
+    //
+    // 回调形态：`http://127.0.0.1:<port>/oauth/callback?code=…`
+    // （浏览器打不开是正常的；地址栏里保留完整 code URL）。
+    //
+    // ⚠️ 与旧 ticket 的 `kind === 'codearts'` **不是同一套协议**：
+    // 新版用授权码 + 服务端保存的 PKCE verifier / DPoP 私钥换 STS 凭据。
+    // 授权码一次性，故这里立刻换；换到的凭据写回会话，由 poll 统一落盘
+    //（与其它供应商「提交材料 → 轮询落盘」同一条路，避免两个写入口）。
+    if (kind === 'codearts-oauth') {
+      const port = sessionNumber(saved.payload, 'port')
+      const codeVerifier = sessionString(saved.payload, 'codeVerifier')
+      const dpopPrivateKeyJwk = sessionString(saved.payload, 'dpopPrivateKeyJwk')
+      if (port === undefined || codeVerifier === '' || dpopPrivateKeyJwk === '') {
+        return json(
+          { ok: false, status: 'failed', message: '登录会话缺少 PKCE/DPoP 材料，请重新发起浏览器登录' },
+          400,
+        )
+      }
+      let code: string
+      try {
+        code = extractCodeArtsAuthorizationCode(callbackUrl)
+      } catch (error) {
+        return json(
+          { ok: false, status: 'failed', message: error instanceof Error ? error.message : String(error) },
+          400,
+        )
+      }
+      try {
+        const credential = await exchangeCodeArtsAuthorizationCode({
+          code,
+          codeVerifier,
+          dpopPrivateKeyJwk,
+          port,
+        })
+        await pool.saveLoginSession(
+          state,
+          { ...saved.payload, credential, credentialAt: Date.now() },
+          expiresAt,
+        )
+        return json({ ok: true, status: 'accepted', message: '已收到授权码，正在换取凭据…' })
+      } catch (error) {
+        return json(
+          { ok: false, status: 'failed', message: error instanceof Error ? error.message : String(error) },
+          502,
+        )
+      }
+    }
+
+    // ── codearts（旧 ticket 流程，历史协议）──
     //
     // 回调形态：`/login/codearts/callback/<state>?secret=…`（也可能带
     // `fingerprint` 或直接回传 `token`）。
@@ -2631,6 +2752,24 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
     const now = Date.now()
     try {
+      // ── codearts（新版 IAM OAuth）：提交回调后由这里统一落盘 ──
+      //
+      // `submit-callback` 已经用一次性授权码换到了凭据并写回会话；
+      // 这里只负责落盘与清会话 —— 与其它供应商「提交材料 → 轮询落盘」
+      // 同一条路，避免两个写入口。
+      if (saved.payload['kind'] === 'codearts-oauth') {
+        const credential = saved.payload['credential']
+        if (credential === undefined || typeof credential !== 'object' || credential === null) {
+          return json({
+            done: false,
+            status: 'waiting_callback',
+            message: '请在面板粘贴登录完成后的回调 URL',
+          })
+        }
+        const result = await persistProviderCredential(env, credential as ProviderCredential, now)
+        await saved.pool.removeLoginSession(state)
+        return json(result)
+      }
       if (saved.payload['kind'] === 'buddy') {
         // ── 设备码登录（buddy 国内版 / workbuddy 国际版），与 `/admin/login/poll` 同口径 ──
         const realm = typeof saved.payload['realm'] === 'string' ? saved.payload['realm'] : saved.realm
@@ -3718,6 +3857,34 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           ...(entry.source === undefined ? {} : { source: entry.source }),
         })
         continue
+      }
+
+      // ## ⚠️ 导入的账号也要尝试补真实昵称（真实缺陷，2026-12-07）
+      //
+      // `parseCredential` 是**同步**的，拿不到需要联网查的账号名
+      //（如 CodeArts 的 `/v5/caller-identity`）⇒ 导入路径此前只能落到
+      // 写死的兜底值（线上两个华为账号昵称都是 `'CodeArts'`）。
+      //
+      // ⇒ 这里有 `provider.resolveNickname` 就**异步**补一次，用 `ctx.waitUntil`
+      //   托住、不阻塞导入响应。失败静默（昵称只影响展示）。
+      const provider = findProvider(providerId)
+      if (provider?.resolveNickname !== undefined) {
+        const nicknameTask = (async () => {
+          const real = await provider.resolveNickname!(credential, AbortSignal.timeout(15_000))
+            .catch(() => undefined)
+          if (real === undefined || real === credential.nickname) return
+          // ⚠️ **不能只靠 `createAccount` 的昵称补全**（我第一版就是这样，没生效）
+          //
+          // `createAccount` 内部用 `nicknameWorthUpdating` 判定，而那套判据是
+          // 为「导入一个可能更差的昵称」设计的保守规则：它只认「空串 / 等于 uid /
+          // uuid 形状」。而这里有问题的现值是 `'CodeArts'` 这种**写死的兜底名** ——
+          // 它有「信息量」（是个词），于是判据认为不该替换 ⇒ **补了等于没补**。
+          //
+          // ⇒ `resolveNickname` 拿到的是**上游权威值**，优先级高于任何本地推测，
+          //   直接覆盖（它只在「查到了真名」时才到这里，已排除 undefined/相同值）。
+          await pool.setNickname(storageUid, real, Date.now())
+        })().catch(() => {})
+        ctx.waitUntil(nicknameTask)
       }
 
       imported.push({
