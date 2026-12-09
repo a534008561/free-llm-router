@@ -2471,6 +2471,169 @@ test('🔴 浅色模式必须同时覆盖 `.switch.on`（否则「已启用」�
     '⚠️ auto 模式还要覆盖 ::after（滑块的白色圆点）')
 })
 
+test('🔴 浅色模式下「启用」按钮（.prov-sw.is-off）不得白底白字', () => {
+  // ## 用户**两次**报障：「这个浅色模式开关还是看不到啊，还是白色的」
+  //
+  // ⚠️ 我第一次改错了元素 —— 修的是 `.switch`（模型管理里的开关），
+  // 而用户说的是**供应商管理弹窗**里那个，它是 `.prov-sw` **文字按钮**
+  //（`sw.textContent = off ? '启用' : '关闭'`），根本不是 `.switch`。
+  //
+  // 真凶：`html[data-theme='light'] button.prov-sw { background: #ffffff }`
+  // 把「已关闭」态（`.is-off`，本应是**强调色实心**）的背景覆盖成白色，
+  // 而 `.is-off` 的文字是 `color: #fff` ⇒ **白底白字，完全不可见**。
+  //
+  // ⚠️ 权重刚好压过去：`html[data-theme='light'] button.prov-sw` 与
+  // `button.prov-sw.is-off` **权重相同**（都是 0,2,1），后写的赢。
+  //
+  // ⇒ 教训：**按 class 名猜元素不如先看渲染它的那段 JS**。
+  const css = panelAsset('/panel/style.css')?.body ?? ''
+  // ① 浅色下必须**显式**给 `.is-off` 保留强调色
+  assert.ok(
+    /html\[data-theme='light'\] button\.prov-sw\.is-off\s*\{[^}]*background:\s*var\(--accent\)/.test(css),
+    '🔴 浅色模式必须显式保留 .is-off 的强调色（否则白底白字不可见）',
+  )
+  // ② hover 态也要保留（否则悬停时又变回白的）
+  assert.ok(
+    /html\[data-theme='light'\] button\.prov-sw\.is-off:hover\s*\{[^}]*background:\s*var\(--accent\)/.test(css),
+    '⚠️ 浅色 hover 也要保留强调色',
+  )
+  // ③ 反向：不能只写「白底」而不管 is-off
+  //    （这正是原缺陷的形态：只覆盖了基础类）
+  const lightBlock = css.slice(css.indexOf("html[data-theme='light'] button.prov-sw"))
+  const firstRule = lightBlock.slice(0, lightBlock.indexOf('}'))
+  assert.ok(!/background:\s*#fff/.test(firstRule) || lightBlock.includes('.is-off'),
+    '⚠️ 白底规则之后必须跟 is-off 覆盖')
+})
+
+test('🔴 跟随系统（auto）浅色下「启用」按钮同样不得白底白字', () => {
+  // ## 用户第三次报障（原话）：
+  // 「供应商管理的卡片的启用按钮是白底白字，看不见，只有按下去才变成蓝底」。
+  //
+  // ## 为什么上一轮「修了还是白」
+  //
+  // 上一轮只修了**显式浅色**（`html[data-theme='light']`）。而面板支持三态主题，
+  // 「跟随系统」走的是 `html:not([data-theme])` + `@media (prefers-color-scheme: light)`
+  // —— 那是**另一套独立规则**（项目里已经因为「两套浅色规则只写一处」踩过三次）。
+  //
+  // ## 真凶（这次用**真的层叠计算**验证，不再靠肉眼）
+  //
+  // `html:not([data-theme]) button.ghost { background: #fff }` 权重 **0,2,2**，
+  // `button.prov-sw.is-off` 只有 **0,2,1** ⇒ 蓝底被压成白色；而 `.is-off`
+  // 的文字是 `#fff` ⇒ **白底白字**。悬停时 `button.prov-sw.is-off:hover`
+  // 权重 0,3,1 更高 ⇒ 又变回蓝底 —— 这正是「只有按下去才变成蓝底」。
+  //
+  // ⇒ 本测试不靠「某条规则存在」这种弱断言（上次就是那样假通过的），
+  //   而是按 CSS 层叠规则**实际算出**按钮在每种主题下的背景/文字赢家。
+  const css = stripCssComments(panelAsset('/panel/style.css')?.body ?? '')
+
+  type CssRule = { selector: string; body: string; order: number; lightMedia: boolean }
+  /** 线性扫描 CSS（支持一层 @media 嵌套），收集所有普通规则。 */
+  const parseRules = (source: string): CssRule[] => {
+    const rules: CssRule[] = []
+    const stack: boolean[] = [] // 栈顶：当前是否在 prefers-color-scheme: light 里
+    let i = 0
+    let order = 0
+    let prelude = ''
+    while (i < source.length) {
+      const ch = source[i] as string
+      if (ch === '{') {
+        const head = prelude.trim()
+        if (head.startsWith('@')) {
+          stack.push(/^@media\s*\(prefers-color-scheme:\s*light\)/.test(head))
+          prelude = ''
+          i += 1
+          continue
+        }
+        const end = source.indexOf('}', i)
+        const body = source.slice(i + 1, end)
+        rules.push({ selector: head, body, order: order++, lightMedia: stack.includes(true) })
+        prelude = ''
+        i = end + 1
+        continue
+      }
+      if (ch === '}') {
+        stack.pop()
+        prelude = ''
+        i += 1
+        continue
+      }
+      prelude += ch
+      i += 1
+    }
+    return rules
+  }
+
+  /** 特异性：[#id, .class/[attr]/:pseudo, 元素/::pseudo-element]。 */
+  const specificity = (selector: string): [number, number, number] => {
+    // `:not(...)` 本身不计权重，只计括号里的内容
+    const s = selector.replace(/:not\(([^)]*)\)/g, ' $1 ')
+    const ids = (s.match(/#[\w-]+/g) ?? []).length
+    const classes = (s.match(/\.[\w-]+|\[[^\]]+\]|:(?!:)[\w-]+/g) ?? []).length
+    const elements =
+      (s.match(/(^|[\s>+~])[a-zA-Z][\w-]*/g) ?? []).length
+      + (s.match(/::[\w-]+/g) ?? []).length
+    return [ids, classes, elements]
+  }
+
+  const compare = (a: [number, number, number], b: [number, number, number]): number => {
+    for (let k = 0; k < 3; k += 1) {
+      if (a[k] !== b[k]) return (a[k] as number) - (b[k] as number)
+    }
+    return 0
+  }
+
+  /** 判断一条选择器是否命中「供应商管理里处于已关闭态的按钮」。 */
+  const matchesOffButton = (selector: string, mode: 'dark' | 'light' | 'auto-light', hover: boolean): boolean => {
+    const parts = selector.trim().split(/\s+/)
+    if (parts.length > 2) return false
+    const context = parts.length === 2 ? parts[0] : ''
+    if (context === "html[data-theme='light']") {
+      if (mode !== 'light') return false
+    } else if (context === 'html:not([data-theme])') {
+      if (mode !== 'auto-light') return false
+    } else if (context !== '') {
+      return false
+    }
+    const compound = parts[parts.length - 1] as string
+    if (!/^button(\.|:|$)/.test(compound)) return false
+    if (compound.includes('::')) return false // 伪元素不改变按钮自身的背景
+    if (compound.includes(':hover') !== hover) return false
+    const base = compound.replace(':hover', '')
+    const classes = [...base.matchAll(/\.([\w-]+)/g)].map((m) => m[1] as string)
+    const allowed = new Set(['ghost', 'prov-sw', 'is-off'])
+    return classes.every((c) => allowed.has(c))
+  }
+
+  /** 按层叠规则算出该状态下某个属性的赢家。 */
+  const winner = (mode: 'dark' | 'light' | 'auto-light', hover: boolean, prop: string): string => {
+    let best: { spec: [number, number, number]; order: number; value: string } | null = null
+    for (const rule of parseRules(css)) {
+      if (rule.lightMedia && mode !== 'auto-light') continue
+      for (const selector of rule.selector.split(',')) {
+        if (!matchesOffButton(selector, mode, hover)) continue
+        const decl = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;]+)`).exec(rule.body)
+        if (decl === null) continue
+        const spec = specificity(selector)
+        if (best === null || compare(spec, best.spec) > 0 || (compare(spec, best.spec) === 0 && rule.order > best.order)) {
+          best = { spec, order: rule.order, value: (decl[1] as string).trim() }
+        }
+      }
+    }
+    assert.ok(best !== null, `没有找到 ${mode} / hover=${hover} 下 ${prop} 的规则`)
+    return best.value
+  }
+
+  // 显式浅色、跟随系统浅色、深色三种模式下，已关闭按钮都必须是蓝底白字
+  for (const mode of ['dark', 'light', 'auto-light'] as const) {
+    assert.equal(winner(mode, false, 'background'), 'var(--accent)',
+      `🔴 ${mode} 模式下「启用」按钮必须是蓝底（否则白底白字看不见）`)
+    assert.equal(winner(mode, false, 'color'), '#fff',
+      `🔴 ${mode} 模式下「启用」按钮文字必须是白色（与蓝底配对）`)
+    assert.equal(winner(mode, true, 'background'), 'var(--accent)',
+      `⚠️ ${mode} 模式下悬停也不得把蓝底覆盖掉`)
+  }
+})
+
 test('🔴 弹窗打开时必须锁住背景滚动', () => {
   // 用户原话：「所有的弹窗即使点开了背景也能滑动」。
   const css = panelAsset('/panel/style.css')?.body ?? ''
@@ -2527,4 +2690,63 @@ test('⚠️ 账号积分的三态必须用类名而不是内联颜色', () => {
   }
   assert.ok(/\.acct-credits\.bad\s*\{[^}]*var\(--err\)/.test(css),
     '⚠️ 失败态应走主题变量 --err（不自写颜色）')
+})
+
+test('🔴 「粘贴凭据导入」界面必须**全部隐藏**，但代码完整保留', () => {
+  // 用户要求：「直接全部隐藏啊，只保留代码功能」。
+  //
+  // ## 为什么隐藏
+  //
+  // 现在 15 家全都能从本服务发起登录，那块常驻的 textarea + 导入按钮
+  // 把弹窗撑得很长，还让人以为「必须手动粘贴才能加账号」。
+  //
+  // ## ⚠️ 为什么代码一行不删（这是本条测试的核心）
+  //
+  // 粘贴导入是登录走不通时的**唯一后路**（上游改接口、回调失效、
+  // 拿到别人导出的凭据文件等）。删代码 = 堵死后路；隐藏 UI = 随时可恢复。
+  //
+  // ⚠️ 也**不能**用 `display: none` 隐藏：元素仍占位、仍被读屏念到，
+  // 而且「看不见但 Tab 能聚焦」会非常困惑。**不挂载**最干净。
+  const js = stripJsComments(panelAsset('/panel/app.js')?.body ?? '')
+
+  // ① 不得把 importBox 挂到页面（含被注释掉的形式 —— 剥注释后应为 0 处）
+  assert.ok(!/box\.appendChild\(importBox\)/.test(js),
+    '🔴 不得把「粘贴凭据导入」挂到页面上（用户要求全部隐藏）')
+
+  // ② 但**功能必须完整保留**：DOM 构建、事件绑定、接口调用一个不能少
+  assert.ok(/importBox\.appendChild\(ta\)/.test(js), '⚠️ textarea 构建必须保留')
+  assert.ok(/importBox\.appendChild\(imp\)/.test(js), '⚠️ 导入按钮构建必须保留')
+  assert.ok(/ta\.id = 'modal-import-body'/.test(js), '⚠️ textarea 的 id 要保留')
+  assert.ok(/\/admin\/import/.test(js), '⚠️ 导入接口调用必须保留（这是真正的功能）')
+  assert.ok(/IMPORT_PLACEHOLDER/.test(js), '⚠️ 按供应商区分的示例表要保留')
+  // ③ 导入成功后仍要刷新列表（功能完整的证明）
+  assert.ok(/loadModalAccounts\(\); loadAccounts\(\); loadPool\(\)/.test(js),
+    '⚠️ 导入成功后的刷新逻辑要保留')
+})
+
+
+test('🔴 「粘贴凭据导入」只在界面上隐藏：/admin/import 接口必须保留', () => {
+  // 用户要求：「前几个提交改的添加供应商不显示导入 token 方式，
+  // 你把 api 层面保留，只在界面上不显示」。
+  //
+  // ## 为什么这条必须单独钉住
+  //
+  // 把入口从界面拿掉很容易，但**不能连后端能力一起端掉** —— 粘贴导入是
+  // 登录走不通时的唯一后路（上游改接口、回调失效、拿到别人导出的凭据文件）。
+  // 面板的 DOM 构建代码可以保留（见上一条），后端路由更必须在。
+  const server = readFileSync('src/index.ts', 'utf8')
+  assert.ok(server.includes("path === '/admin/import'"),
+    '🔴 后端必须保留 POST /admin/import（界面隐藏 ≠ 删除 API）')
+  const routeIdx = server.indexOf("path === '/admin/import'")
+  const routeBlock = server.slice(routeIdx, routeIdx + 120)
+  assert.ok(/request\.method === 'POST'/.test(routeBlock),
+    '🔴 /admin/import 必须仍接受 POST')
+
+  // 隐藏入口后，界面上不得再出现「请去粘贴凭据」这类指向不存在入口的文案
+  //（否则用户会照做却找不到地方，症状比直接报错更糟）。
+  const js = stripJsComments(panelAsset('/panel/app.js')?.body ?? '')
+  for (const stale of ['请导入凭据', '可改用「粘贴凭据导入」', '导入或登录']) {
+    assert.ok(!js.includes(stale),
+      `⚠️ 界面文案不得再指向已隐藏的「粘贴凭据导入」入口：${stale}`)
+  }
 })
