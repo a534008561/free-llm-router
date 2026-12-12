@@ -215,10 +215,15 @@ import {
   TRAE_LOGIN_CALLBACK_PATH,
   TRAE_LOGIN_STATE_TTL_MS,
 } from './providers/trae.js'
-import { FAVICON_SVG, panelAsset, securityHeaders, loginSecurityHeaders } from './panel/index.js'
+import { FAVICON_SVG, panelAsset, securityHeaders, loginSecurityHeaders, chatAsset, chatSecurityHeaders } from './panel/index.js'
+import { handleChatApi } from './chat/api.js'
+import { ChatStoreDO } from './chat/ChatStoreDO.js'
 
 // DO 类必须从入口导出，否则 wrangler 找不到绑定目标。
-export { AccountPoolDO, TaskRunnerDO }
+// ⚠️ `ChatStoreDO` 是构造时**必须**存在的类（`blockConcurrencyWhile` 里建表），
+// 故这里既有 import 又有 export —— 不能只写 `export { X } from`，
+// 那会让它成为一个「未被使用」的再导出，打包器可能把它摇掉。
+export { AccountPoolDO, TaskRunnerDO, ChatStoreDO }
 
 /**
  * CORS 响应头（**仅 `/v1/*`**）。
@@ -516,16 +521,57 @@ async function persistProviderCredential(
   now: number,
 ): Promise<Record<string, unknown>> {
   const providerId = credential.provider
-  const storageUid = storageUidFor(providerId, credential.uid)
-  const realm = credential.extras['realm'] ?? 'cn'
+  /*
+   * 🔴 **落库前补齐昵称**（真实缺陷，2026-12-12）。
+   *
+   * 用户反馈：「商汤和 qodercn 的用户名又不行了」。
+   *
+   * 根因：设备码/扫码登录的令牌响应里**没有用户名**，两个适配器都为此写了
+   * 补全函数（`fetchQoderUserNickname` / `enrichRaccoonCredential`），
+   * 但**没有任何地方调用它们** —— `fetchQoderUserNickname` 全仓库只有定义与注释。
+   *
+   * 于是 `nickname` 永远停在适配器的兜底值（qoder 是 `uid`，raccoon 是
+   * `Raccoon <uid>`），面板上显示成一串 UUID，看起来就是「用户名丢了」。
+   *
+   * ⚠️ 补全**必须在这里做**而不是在各登录分支：登录入口有 20 多处（设备码、
+   * 扫码、粘贴回调、API 密钥…），逐处加必然漏；而它们全部经由本函数落库。
+   *
+   * ⚠️ 补全失败**不能**影响落库（昵称只是展示信息）。
+   */
+  let finalCredential = credential
+  try {
+    if (providerId === 'qoder' || providerId === 'qodercn') {
+      const { fetchQoderUserNickname } = await import('./providers/qoder.js')
+      const name = await fetchQoderUserNickname(providerId, credential, AbortSignal.timeout(10_000))
+      if (name !== undefined && name.trim() !== '') {
+        finalCredential = { ...credential, nickname: name.trim() }
+      }
+    } else if (providerId === 'raccoon') {
+      const { enrichRaccoonCredential } = await import('./providers/raccoon.js')
+      const enriched = await enrichRaccoonCredential(credential, AbortSignal.timeout(10_000))
+      // ⚠️ 只有真拿到东西才采信：`enrich` 失败时**原样返回**，
+      // 直接赋值会把 uid 稳定化那次也算成功，实际什么都没补。
+      if (enriched.nickname !== credential.nickname || enriched.uid !== credential.uid) {
+        finalCredential = { ...credential, nickname: enriched.nickname }
+      }
+    }
+  } catch (error) {
+    console.warn(
+      `[login] ${providerId} 昵称补全失败（不影响登录）：`,
+      error instanceof Error ? error.message : String(error),
+    )
+  }
+
+  const storageUid = storageUidFor(providerId, finalCredential.uid)
+  const realm = finalCredential.extras['realm'] ?? 'cn'
   const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
   await pool.createAccount(
-    { uid: storageUid, nickname: credential.nickname, realm, provider: providerId },
+    { uid: storageUid, nickname: finalCredential.nickname, realm, provider: providerId },
     now,
   )
   await pool.revive(storageUid, now)
-  await pool.putCredential(storageUid, credential, now)
-  return { done: true, provider: providerId, uid: storageUid, nickname: credential.nickname, realm }
+  await pool.putCredential(storageUid, finalCredential, now)
+  return { done: true, provider: providerId, uid: storageUid, nickname: finalCredential.nickname, realm }
 }
 
 /**
@@ -1477,6 +1523,40 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     })
   }
 
+  // ── /chat 静态资源（**免鉴权**，理由与面板完全相同） ──
+  //
+  // ⚠️ 聊天页同样不含任何敏感信息：它不知道有哪些账号、也不知道任何 token。
+  // 真正的数据在 `/chat/api/*`（要 Bearer）与 `/v1/*`（要 Bearer）后面。
+  // 页面把密钥存 localStorage、每个请求带 Authorization 头 —— 不用 cookie。
+  //
+  // ⚠️ **必须放在 `/chat/api/*` 的路由之前**：`chatAsset` 只匹配精确路径
+  //（不含 `/chat/api/...`），故两者不会冲突，但顺序上先判静态资源更省一次
+  // 字符串比较（静态资源请求量远大于 API）。
+  const chatFile = chatAsset(path)
+  if (chatFile !== undefined) {
+    return new Response(chatFile.body, {
+      status: 200,
+      // ⚠️ 聊天页有自己的 CSP：它含真实 `<form>`（连接密钥那一步），
+      // `form-action 'none'` 会拦掉提交（见 `CSP_CHAT` 的说明）。
+      headers: { ...chatSecurityHeaders(), 'content-type': chatFile.contentType },
+    })
+  }
+
+  // ── /chat/api/*：聊天记录的读写（**必须鉴权**） ──
+  //
+  // ⚠️ 放在这里而不是 `/v1/*` 那一段：它走的是**子密钥或主密钥**，
+  // 但语义是「管理自己的聊天记录」，与模型网关无关。
+  // 数据隔离由 DO 实例边界保证（见 `chat/tenant.ts`）。
+  if (path === '/chat/api' || path.startsWith('/chat/api/')) {
+    // ⚠️ `handleChatApi` 的返回类型是 `Response | undefined`（它先判前缀再分发），
+    // 但这里已经确认过前缀，故它必然返回响应。
+    // 兜底一个 404 而不是 `!` 断言：万一将来它改了判据变成不认某个子路径，
+    // 我们想要的是一条可读的 404，而不是运行时的 `undefined` 响应。
+    const chatResponse = await handleChatApi(request, env, path)
+    return chatResponse ?? json({ error: { message: '未知的聊天接口', type: 'not_found' } }, 404)
+  }
+
+
   // ── /favicon.ico：返回**真正的图标**（不能是 204） ──
   //
   // 🔴 **这里返回 204 会让 `<link rel="icon">` 完全失效**（用户报障，2026-11-27）
@@ -1503,6 +1583,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         'cache-control': 'public, max-age=86400',
       },
     })
+  }
+
+  // 老的 /chat 前缀（无尾斜杠）重定向到带斜杠，避免相对路径解析错误
+  if (path === '/chat') {
+    return new Response(null, { status: 302, headers: { location: '/chat/' } })
   }
 
   // 老的 /panel 前缀（无尾斜杠）重定向到带斜杠，避免相对路径解析错误
@@ -1755,7 +1840,17 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const providerId = body.provider ?? ''
     // ⚠️ 会话分片必须与**账号将要落入的分片**一致，否则轮询时找不到会话
     //（轮询按 realm 逐个分片查，见 `/admin/providers/login/poll`）。
-    const loginRealm = body.realm ?? (providerId === WORKBUDDY_INTL.id ? 'global' : 'cn')
+    /*
+     * ⚠️ 登录会话必须落在**账号将要落入的同一个分片**。
+     *
+     * `minimaxintl` 的凭据现在带 `extras.realm = 'global'`（见
+     * `minimax.ts` 的 `parseCredential` 包装），若会话仍存 `cn`，
+     * 就会出现「会话在 cn、账号在 global」的分裂 —— 轮询虽能跨分片找到会话，
+     * 但后续按 realm 的管理操作会两边都看不到完整状态。
+     */
+    const loginRealm = body.realm ?? (
+      providerId === WORKBUDDY_INTL.id || providerId === 'minimaxintl' ? 'global' : 'cn'
+    )
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(loginRealm))
 
     // ── qoder（阿里系，国际版）/ qodercn（中国版） ──
@@ -3991,6 +4086,62 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const stub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const counts = await stub.counts(realm, Date.now())
     return json({ realm, counts })
+  }
+
+  /*
+   * ── 回填昵称（一次性修复动作，可重复执行）──
+   *
+   * 用户反馈「商汤和 qodercn 的用户名不行」的**存量**数据修复。
+   *
+   * 根因见 `persistProviderCredential`：补全函数存在但从未被调用，
+   * 于是历史账号的 `nickname` 停留在 uid。上面的修复只对**新登录**生效，
+   * 已存在的账号要主动回填一次。
+   *
+   * ⚠️ 逐个账号走一次上游 `userinfo` —— 那是唯一能拿到真名的来源。
+   * 失败**不阻断**其余账号（用 allSettled 语义逐个 try）。
+   */
+  if (path === '/admin/accounts/refill-nicknames' && request.method === 'POST') {
+    const realm = url.searchParams.get('realm') ?? 'cn'
+    const refillPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const refillAccounts = await refillPool.listAccounts(realm, Date.now())
+    const results: Array<{ uid: string, from: string, to: string, ok: boolean }> = []
+    for (const account of refillAccounts) {
+      const pid = account.provider ?? ''
+      if (pid !== 'qoder' && pid !== 'qodercn' && pid !== 'raccoon') continue
+      try {
+        const cred = (await (refillPool.getCredential(account.uid) as Promise<unknown>)) as
+          | ProviderCredential
+          | undefined
+        if (cred === undefined) continue
+        let name: string | undefined
+        if (pid === 'qoder' || pid === 'qodercn') {
+          const { fetchQoderUserNickname } = await import('./providers/qoder.js')
+          name = await fetchQoderUserNickname(pid, cred, AbortSignal.timeout(10_000))
+        } else {
+          const { enrichRaccoonCredential } = await import('./providers/raccoon.js')
+          const enriched = await enrichRaccoonCredential(cred, AbortSignal.timeout(10_000))
+          if (enriched.nickname !== cred.nickname) name = enriched.nickname
+        }
+        const target = (name ?? '').trim()
+        if (target === '' || target === account.nickname) {
+          results.push({ uid: account.uid, from: account.nickname, to: account.nickname, ok: false })
+          continue
+        }
+        await refillPool.createAccount(
+          { uid: account.uid, nickname: target, realm, provider: pid },
+          Date.now(),
+        )
+        results.push({ uid: account.uid, from: account.nickname, to: target, ok: true })
+      } catch (error) {
+        results.push({
+          uid: account.uid,
+          from: account.nickname,
+          to: error instanceof Error ? error.message.slice(0, 80) : 'error',
+          ok: false,
+        })
+      }
+    }
+    return json({ realm, updated: results.filter((r) => r.ok).length, results })
   }
 
   // ── 账号列表 ──
