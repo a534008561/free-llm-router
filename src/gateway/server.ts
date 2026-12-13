@@ -40,6 +40,8 @@ import {
 // ⚠️ 裸名别名（官方拼写 → 聚合规范名）—— 与 canonical-models 共用同一张表，
 // 免得「面板显示的规范名」与「路由认识的别名」两处各写一份、慢慢分叉。
 import { aggregateAliasForBareModel } from '../providers/canonical-models.js'
+// ⚠️ 续期单飞闸门（跨供应商）：同一账号并发续期会互相作废一次性 RT。
+import { withRefreshGate } from '../providers/refresh-gate.js'
 import { bindBuddy } from '../providers/buddy.js'
 import {
   AGGREGATE_AUTO,
@@ -1263,6 +1265,11 @@ async function handleProviderChat(input: {
     // ⚠️ 续期只试一次（见下方 401 分支的说明）。
     let refreshed = false
     /**
+     * 续期已经**成功返回**（拿到新凭据）—— 用于区分「续期失败」与
+     * 「续期成功但重放失败」（见 catch 分支的说明）。
+     */
+    let refreshedDuringRetry = false
+    /**
      * 续期失败的原因（若有）。
      *
      * ⚠️ 必须**回给用户**，不能只进日志 —— 否则用户看到的是上游那句
@@ -1287,8 +1294,12 @@ async function handleProviderChat(input: {
       if (isAuthLikeFailure(0, message) && provider.refresh !== undefined && !refreshed) {
         try {
           refreshed = true
-          const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
+          // ⚠️ 走共享单飞闸门：一次性 RT 被并发消费会让健康账号「失效」
+          const fresh = await withRefreshGate(providerId, picked.uid, () =>
+            provider.refresh!(credential, AbortSignal.timeout(30_000)),
+          )
           await pool.putCredential(picked.uid, fresh, Date.now())
+          refreshedDuringRetry = true
           console.warn(`[refresh] ${providerId} 续期成功（catch 分支），已回写凭据`)
           const retry = await provider.chat(fresh, { model, body, signal: request.signal })
           if (retry.ok && retry.body !== null) {
@@ -1331,18 +1342,26 @@ async function handleProviderChat(input: {
           }
         } catch (refreshError) {
           /*
-           * 🔴 **续期失败原因必须留给用户看**（真实缺陷，2026-12-12）。
+           * 🔴 **区分「续期本身失败」与「续期成功但重放仍失败」**
+           * （真实缺陷，2026-12-13）。
            *
-           * 这个 catch 分支以前只 `console.error`，`refreshFailure` 仍然是空串，
-           * 于是最终返回给用户的是**原始 401**（`invalid access token`）——
-           * 而真实原因可能是「refresh_token 已失效，请重新登录」。
-           * 两者的处置完全不同：前者让人以为账号坏了，后者是明确的重登录指引。
+           * 这个 catch 同时接住两种异常：
+           * ① `provider.refresh()` 抛错 —— 真·续期失败；
+           * ② **续期成功后的重放**（上面那个 `provider.chat(fresh, …)`）抛错 ——
+           *    续期是好的，失败的是**新令牌也调不通**。
            *
-           * 下面的 `!upstream.ok` 分支早就把 `refreshFailure` 拼进文案了
-           *（见 1564 行），只有这条 catch 路径漏了 —— 又是「同一个 bug 只修一半」。
+           * 我上一版把两者都写成「自动续期也失败了」，于是出现自相矛盾的文案：
+           * `invalid access token（自动续期也失败了：…invalid access token）`
+           * —— 用户看到的括号里外是同一句话，完全误导。
+           *
+           * ⇒ 用 `refreshed` 区分：它已在 `refresh()` 之前置 true，
+           *   所以走到 catch 时若重放是问题，`refreshed` 恒为 true。
+           *   ⚠️ 但那样无法区分「refresh 抛错」与「重放抛错」，故再加一个标记。
            */
-          refreshFailure = refreshError instanceof Error ? refreshError.message : String(refreshError)
-          console.error(`[refresh] ${providerId} 续期失败：`, refreshFailure)
+          refreshFailure = refreshedDuringRetry
+            ? `续期成功但新令牌仍不可用：${refreshError instanceof Error ? refreshError.message : String(refreshError)}`
+            : (refreshError instanceof Error ? refreshError.message : String(refreshError))
+          console.error(`[refresh] ${providerId} 续期/重放失败：`, refreshFailure)
         }
       }
 
@@ -1376,12 +1395,23 @@ async function handleProviderChat(input: {
         : 0
       const { kind } = classify(status, message)
       const mapped = mapErrorToPunishment(kind)
+      /*
+       * ⚠️ provider 自己解析出的「多久之后再来」要传下去（真实缺陷，2026-12-13）。
+       *
+       * 有些家不给 `Retry-After` 头，把时长写在正文里（Cline：`Try again in 19h 39m`）。
+       * 不传的话冷却会退回首头或 1 小时快照 —— 而真实等待 19 小时，
+       * 于是每次重试都再罚一次，账号永远用不了。
+       */
+      const providerRetryAfterMs = error instanceof Error && 'retryAfterMs' in error
+        ? (error as { retryAfterMs?: number }).retryAfterMs
+        : undefined
       if (mapped.punish) {
         const t = pool
           .applyFailure({
             uid: picked.uid,
             kind: mapped.dimension,
             now: Date.now(),
+            ...(providerRetryAfterMs === undefined ? {} : { resetAt: Date.now() + providerRetryAfterMs }),
             reason: `${providerId}: ${message}`.slice(0, 200),
           })
           .catch(() => {})
@@ -1423,8 +1453,12 @@ async function handleProviderChat(input: {
       if (isAuthLikeFailure(upstream.status, text) && provider.refresh !== undefined && !refreshed) {
         try {
           refreshed = true
-          const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
+          // ⚠️ 走共享单飞闸门：一次性 RT 被并发消费会让健康账号「失效」
+          const fresh = await withRefreshGate(providerId, picked.uid, () =>
+            provider.refresh!(credential, AbortSignal.timeout(30_000)),
+          )
           await pool.putCredential(picked.uid, fresh, Date.now())
+            refreshedDuringRetry = true
           // ⚠️ 重放请求（用新凭据）。这里直接用 continue 会重新选号，
           // 但我们要的是**同一个号**换新令牌重试 —— 故显式再发一次。
           const retry = await provider.chat(fresh, { model, body, signal: request.signal })
@@ -1726,7 +1760,34 @@ export async function describeNoAccount(
     const waits = cooling.map((a) => Math.max(a.until, a.breakerUntil, a.degradeUntil) - now)
     const maxWait = Math.max(...waits)
     const mins = Math.max(1, Math.round(maxWait / 60_000))
-    return `供应商「${provider}」的 ${accounts.length} 个账号都在冷却中（因连续失败触发退避），约 ${mins} 分钟后自动恢复`
+    /*
+     * 🔴 **必须说清是哪种冷却**（真实缺陷，2026-12-13）。
+     *
+     * 用户反馈：「中国的 MiniMax 模型一调用就限流，明明根本没用过」。
+     *
+     * 实情是账号被上游 402（`insufficient_balance_error`）判了**硬冷却到次日 04:00**，
+     * 而原文案一律写「因连续失败触发退避」—— 用户看到的是「限流」，
+     * 自然觉得「我没用过怎么就限流了」。
+     *
+     * 两种冷却的处置完全不同：
+     * - 限流（`soft`/`model`）⇒ 等一会儿即可；
+     * - 余额不足（`hard`）⇒ **等也没用**，要去充值或换号。
+     *
+     * ⇒ 按 `coolKind` 如实说明，并把 `reason`（含上游原文）附上，
+     * 让用户一眼看出该做什么。
+     */
+    const kinds = new Set(cooling.map((a) => a.coolKind))
+    const hardOnly = kinds.size === 1 && kinds.has('hard')
+    const reason = cooling
+      .map((a) => (a.reason ?? '').trim())
+      .find((r) => r !== '') ?? ''
+    const hint = hardOnly
+      ? '上游判定「余额不足 / 额度耗尽」，冷却到次日 04:00，'
+        + '**等待不会恢复**，需要充值或换账号'
+      : '通常是上游限流或临时故障，等待即可恢复'
+    return `供应商「${provider}」的 ${accounts.length} 个账号都在冷却中：${hint}，`
+      + `最长约 ${mins} 分钟后自动恢复`
+      + (reason === '' ? '' : `（最近一次原因：${reason.slice(0, 120)}）`)
   }
   const disabled = accounts.filter((a) => a.disabled)
   if (disabled.length === accounts.length) {

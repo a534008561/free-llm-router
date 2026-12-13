@@ -168,7 +168,24 @@ const FALLBACK_MODELS: readonly string[] = [
   'glm-5.3-flash',
   'openpangu-2.0-flash', 'openpangu-2.0-pro',
   'deepseek-v4-flash', 'deepseek-v4-pro',
-  'deepseek-v4.1-flash',
+  /*
+   * 🔴 上游把「旧版」与「带日期的新版」作为**两个独立条目**下发，
+   * 且**可用性不一致**（2026-12-13 真机逐 id 实测，3 个账号完全一致）：
+   *
+   * | id | 结果 |
+   * |---|---|
+   * | `deepseek-v4.1-flash` | `TM.000010051` 无权调用 |
+   * | `deepseek-v4.1-flash-1017` | **成功（真实 delta 流）** |
+   * | `glm-5.3-flash` | **成功** |
+   * | `glm-5.3-flash-1017` | `TM.000010051` |
+   *
+   * ⇒ **不能统一裁后缀、也不能统一补后缀** —— 两者必须都列出来，
+   * 由上游裁决哪一条对当前账号可用。
+   *
+   * 兜底表里补上实测可用的那条，保证远端目录取不到时（网关常回
+   * `4000 invalid channel`）用户仍能看到并使用它。
+   */
+  'deepseek-v4.1-flash-1017',
 ]
 
 /**
@@ -186,14 +203,26 @@ const CONTEXT_WINDOWS: ReadonlyMap<string, number> = new Map([
 ])
 
 /**
- * benefit（免费额度）模型兜底集合（`models.ts:52` 的 `CODEARTS_BENEFIT_FALLBACK`）。
+ * 运行期「补上 `maas_type: benefit` 后**真的成功过**」的模型集合。
  *
- * ⚠️ **判定不能靠「名字里带 flash」这类猜测**：`deepseek-v4-flash`（无后缀）
- * 与 `glm-5.3-flash` 名字形态相同，benefit 属性却相反 —— 前者带上
- * `maas_type` 会 `unsupported model`。唯一权威来源是 gateway/config 的模型
- * 清单 ∪ 本兜底表（`models.ts:351-365`）。
+ * ## 🔴 为什么原来的兜底表被删了（真实缺陷，2026-12-13）
+ *
+ * 原先这里有一张 `['glm-5.3-flash','deepseek-v4.1-flash']` 的猜测表。
+ * 真机实测（同账号、只换这一个头）证明它**猜错了第一个**：
+ *
+ * | 模型 | 不带该头 | 带该头 |
+ * |---|---|---|
+ * | `glm-5.3-flash` | **200 + 真实 SSE** | `InferHub.APIG.0101.404` |
+ *
+ * ⇒ 带头反而把它打坏了。
+ *
+ * 参考实现的原则是「只把**补头后真的成功了**的模型记入」（`llm-adapter.ts:361-363`），
+ * 绝不在失败时记 —— 否则会把「上游根本没有这个模型」学成 benefit，永久错判。
+ *
+ * ⚠️ 这是模块级 `Set`：Workers 跨 isolate 不共享，故每个 isolate 会重新学习一次。
+ * 代价是多一次请求，但不会错。
  */
-const BENEFIT_FALLBACK: readonly string[] = ['glm-5.3-flash', 'deepseek-v4.1-flash']
+const codeArtsBenefitLearned = new Set<string>()
 
 // ── 签名（华为 SDK-HMAC-SHA256） ──
 
@@ -381,16 +410,59 @@ let cachedModelsAt = 0
 const MODEL_CACHE_TTL_MS = 2 * 3_600_000
 
 /**
- * 判断某模型是否为 benefit（免费额度）模型 —— 决定 chat 请求是否必须带
- * `maas_type: benefit`（`models.ts:362-365`）。
+ * 判断某模型是否为 benefit（免费额度）模型 —— 决定 chat 请求是否带
+ * `maas_type: benefit`。
  *
- * ⚠️ 这是**必须**的：不带该头，benefit 模型一律
- * `InferHub.002002009.404 The model is not registered`
- * （`llm-adapter.ts:1139-1146`）。
+ * ## 🔴 默认**不带**（真实缺陷，2026-12-13 真机实测）
+ *
+ * 用户反馈「codearts 不可能是账号问题，我在参考项目上都能用」—— 他是对的。
+ *
+ * 我对上游逐项实测（同账号、只换这一个头）：
+ *
+ * | 模型 | **不带** `maas_type` | **带** `maas_type: benefit` |
+ * |---|---|---|
+ * | `glm-5.3-flash` | **HTTP 200 + 真实 SSE 流**（首帧就有 `reasoning_content`） | `InferHub.APIG.0101.404`（API 未发布） |
+ * | `deepseek-v4.1-flash` | `TM.000010051` 无权限 | `TM.000010051` 无权限 |
+ *
+ * ⇒ `glm-5.3-flash` **本人可用**，是我们**主动加头把它打坏**的。
+ *
+ * 更糟的是这个错误是 **HTTP 200 + 流内错误帧**，而我们的「去头重试」只处理
+ * 非 2xx ⇒ **永远不会触发**，用户只能看到那句误导性的「API 未发布」。
+ *
+ * ## 为什么删掉兜底表
+ *
+ * 原实现把 `['glm-5.3-flash','deepseek-v4.1-flash']` 当受益模型兜底 ——
+ * 那是对上游属性的**猜测**，而实测证明第一个猜错了。
+ *
+ * 参考实现的原则是「唯一权威来源是 gateway/config 的模型清单 ∪ 已学习集合」，
+ * 且**只把『补头后真的成功过』的模型记入学习集合**
+ *（`llm-adapter.ts:361-363`：不会把「上游根本不存在这个模型」记成 benefit）。
+ *
+ * ⇒ 现在的判据只有两个**正面证据**：
+ * 1. 远端目录明确标记（`remoteBenefitIds`）；
+ * 2. 运行期「补头后成功」学习到的（见 `markCodeArtsBenefitLearned`）。
+ *
+ * 没有证据就**不带头** —— 宁可少一个头，也不要打坏一个本来能用的模型。
  */
 export function isCodeArtsBenefitModel(model: string): boolean {
   if (remoteBenefitIds !== undefined && remoteBenefitIds.includes(model)) return true
-  return BENEFIT_FALLBACK.includes(model)
+  return codeArtsBenefitLearned.has(model)
+}
+
+/**
+ * 运行期学习：某模型**补上 benefit 头后成功过**。
+ *
+ * ⚠️ 只在收到成功响应后调用（见 `chat()`），绝不在失败时调用 ——
+ * 否则会把「上游根本没有这个模型」学成 benefit，造成永久性错判。
+ */
+export function markCodeArtsBenefitLearned(model: string): void {
+  if (codeArtsBenefitLearned.size >= 64) return
+  codeArtsBenefitLearned.add(model)
+}
+
+/** 本进程内已学到的受益模型（诊断用）。 */
+export function codeArtsBenefitLearnedModels(): string[] {
+  return [...codeArtsBenefitLearned]
 }
 
 /** 去掉模型 id 末尾的日期版本后缀（`models.ts:77-85` 的 `normalizeModelId`）。 */
@@ -405,23 +477,47 @@ export function normalizeModelId(id: string): string {
 }
 
 /**
- * 解析模型条目（`models.ts:87-100`）。
+ * 解析模型条目。
  *
  * ⚠️ 过滤视觉（VL）模型：id 含 `-VL-` 或以 `-VL` 结尾的条目上下文小、
  * 不支持工具调用，不适合当 agent 主模型（源实现同样剔除）。
+ *
+ * ## 🔴 **对外 id 必须是原始 `model_id`，不裁版本后缀**（真实缺陷，2026-12-13）
+ *
+ * 用户反馈「我现在用的就是 codearts 的 DeepSeek，你跟我说用不了」—— 他是对的。
+ *
+ * 我对上游逐账号逐 id 实测（同账号、只换 model）：
+ *
+ * | model_id | 3 个账号的结果 |
+ * |---|---|
+ * | `deepseek-v4.1-flash` | **全部 `TM.000010051`**（无权调用） |
+ * | `deepseek-v4.1-flash-1017` | **全部成功**（真实 `delta` 流） |
+ *
+ * 根因就在这里：上游把「旧版」与「带日期的新版」作为**两个独立条目**同时下发，
+ * 而原实现用 `normalizeModelId(rawId)` 的产物**既当对外 id、又当 `seen` 去重键**
+ * ⇒ 带 `-1017` 的那条被**静默吞掉** ⇒ 我们只暴露了那个上游不认的裸 id。
+ *
+ * 参考实现 2026-10-27 修过**完全相同**的缺陷，原文：
+ * > 修前这里用 `normalizeModelId(rawId)` 的产物做 id 与去重键 ⇒ 带版本号的那条
+ * > 被静默吞掉 ⇒ 用户报障「IDE 里已更新到 1017，我们的列表没更新」。
+ *
+ * ⇒ 现在 `id` 与 `seen` 的键都用原始 `rawId`；`normalizeModelId` 只保留两处
+ * 内部用途（benefit 判定、展示名缺失时的兜底）。
  */
 function parseModelEntry(
   entry: Record<string, unknown>,
   seen: Set<string>,
-): { id: string; name: string; priceFactor: number | undefined } | undefined {
+): { id: string; name: string, priceFactor: number | undefined } | undefined {
   const rawId = readString(entry, 'model_id')
   if (rawId.length === 0) return undefined
-  const id = normalizeModelId(rawId)
+  // ⚠️ 原始 id（不裁后缀）；去重键也用它，否则并存的版本会被合并掉
+  const id = rawId
   if (id.includes('-VL-') || id.endsWith('-VL')) return undefined
-  const rawName = readString(entry, 'model_name')
-  const name = rawName.length > 0 ? normalizeModelId(rawName) : id
   if (seen.has(id)) return undefined
   seen.add(id)
+  const rawName = readString(entry, 'model_name')
+  // ⚠️ 展示名也**不裁**：`DeepSeek-V4.1-Flash-1017` 里的 1017 正是版本信息
+  const name = rawName.length > 0 ? rawName : normalizeModelId(id)
   return { id, name, priceFactor: creditRateOf(entry['credit']) }
 }
 
@@ -1316,12 +1412,64 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
  *   去掉头重试一次。本层**不做**流内重试（那要求把响应体读进内存，破坏流式），
  *   改为如实透传错误帧给客户端 —— 由调用方换号或换模型。
  */
+/**
+ * 模型 id 的**可用别名**：裸 id → 实测可用的带版本 id。
+ *
+ * ## 🔴 为什么需要（真实缺陷，2026-12-13）
+ *
+ * 上游把「旧版」与「带日期的新版」作为两个独立条目下发，而**哪一条可用并不统一**
+ * （真机逐 id 实测，3 个账号完全一致）：
+ *
+ * | id | 结果 |
+ * |---|---|
+ * | `deepseek-v4.1-flash` | `TM.000010051` 无权调用 |
+ * | `deepseek-v4.1-flash-1017` | **成功** |
+ * | `glm-5.3-flash` | **成功** |
+ * | `glm-5.3-flash-1017` | `TM.000010051` |
+ *
+ * ⇒ 客户端配置里若写着裸 `deepseek-v4.1-flash`（那是历史推荐写法，
+ * 也是很多客户端的默认值），它**永远调不通**，而用户完全看不出「只是差了个后缀」。
+ *
+ * 这张表把它**自动纠正**到实测可用的那条 —— 只在裸 id 本身不可用时才纠正，
+ * 且**不删掉**裸 id 的目录条目（用户仍可显式选择它并看到真实错误）。
+ *
+ * ⚠️ 只登记**真机验证过**的映射，不靠命名规律推断（`glm` 就是反例）。
+ */
+const MODEL_ID_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017'],
+])
+
+/**
+ * 把请求里的模型 id 解析成**实际要发给上游的 id**。
+ *
+ * ⚠️ 返回 `{ model, rewritten }`：`rewritten` 用于诊断日志，
+ * 便于回答「用户说选的 A，为什么打的是 B」。
+ */
+export function resolveCodeArtsModelId(requested: string): { model: string, rewritten: boolean } {
+  const mapped = MODEL_ID_ALIASES.get(requested)
+  if (mapped === undefined) return { model: requested, rewritten: false }
+  return { model: mapped, rewritten: true }
+}
+
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
-  const body: Record<string, unknown> = { ...request.body, stream: true, tool_stream: true }
+  /*
+   * ⚠️ 先把模型 id 解析成实测可用的那条（见 `MODEL_ID_ALIASES` 的说明），
+   * **再**构造请求体 —— 否则发出去的还是那个永远 401/无权 的裸 id。
+   */
+  const resolved = resolveCodeArtsModelId(request.model)
+  if (resolved.rewritten) {
+    console.warn(`[codearts] 模型 id 别名：${request.model} → ${resolved.model}`)
+  }
+  const body: Record<string, unknown> = {
+    ...request.body,
+    model: resolved.model,
+    stream: true,
+    tool_stream: true,
+  }
   const payload = new TextEncoder().encode(JSON.stringify(body))
   const url = `${CODEARTS_CHAT_BASE}/chat/completions`
 
-  const isBenefit = isCodeArtsBenefitModel(request.model)
+  const isBenefit = isCodeArtsBenefitModel(resolved.model)
 
   /**
    * 发一次请求；`benefit` 为真时带上 `maas_type`（且该头参与签名）。
@@ -1361,36 +1509,53 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
   }
 
   /*
-   * ## benefit 专用的**一次性回退**（新增，2026-12-11）
+   * ## benefit 头的**双向**一次性纠正（2026-12-13 真机实测后重写）
    *
-   * 实测现象：`glm-5.3-flash`（benefit 模型）恒回
-   * `InferHub.APIG.0101.404 The API does not exist or has not been published
-   * in the environment`，而同一账号打 `deepseek-v4.1-flash` 回的是
-   * `TM.000010051 无权调用该模型` —— **两种错误、同一个账号**，
-   * 说明是一条通道没发布、另一条发布了但无权限。
+   * 实测（同账号、只换这一个头）：
    *
-   * 参考实现只处理了「HTTP 200 + 流内 `InferHub.4004.200 benefit not found`」
-   * 这一种形态（去掉头重试）。而 APIG 的 0101 是**非 2xx**，
-   * 原实现直接把它透传出去，于是用户看到「API 不存在」这种无从下手的报错。
+   * | 模型 | 不带 | 带 `maas_type: benefit` |
+   * |---|---|---|
+   * | `glm-5.3-flash` | **200 + 真实 SSE** | `InferHub.APIG.0101.404` |
    *
-   * ⇒ 这里补一条：**benefit 请求返回非 2xx 时，去掉头重试一次**。
+   * ⇒ 两个方向都会错，所以默认**不带**（见 `isCodeArtsBenefitModel`），
+   * 只在**有证据**时纠正：
+   *
+   * 1. **带头失败** ⇒ 去掉头重试一次（账号没有 benefit 包 / 该模型不在 benefit 通道）；
+   * 2. **不带头失败且报「模型未注册」** ⇒ 补上头重试一次，**成功才学习**
+   *   （`InferHub.002002009.404 The model is not registered` 是 benefit-only 的特征）。
    *
    * ⚠️ 三条约束，缺一条都会变糟：
-   * 1. **只重试一次**（无限重试会把上游打成风控目标）；
-   * 2. **只在发出了 benefit 头时才重试**（否则是无意义的重复请求）；
-   * 3. **重试前先把响应体读完并丢弃** —— 不读会在 Workers 上泄漏连接
-   *    （referenced: 本项目在别处记录的「未消费 body」问题）。
+   * 1. **每个方向只重试一次**（无限重试会把上游打成风控目标）；
+   * 2. **先读完并丢弃响应体**再重试 —— 不读会在 Workers 上泄漏连接；
+   * 3. **只有成功才写学习集合** —— 失败时记会把「上游根本没这个模型」学成
+   *    benefit，造成永久错判（参考实现 `llm-adapter.ts:361-363` 同一条纪律）。
    */
-  if (isBenefit && !response.ok) {
-    try { await response.arrayBuffer() } catch { /* 读不到也无所谓，本来就要丢弃 */ }
-    try {
-      const retry = await send(false)
-      if (retry.ok) return retry
-      // 重试也失败：把**重试的**响应返回（它的报错更可能是真实原因：
-      // 不走 benefit 通道时的鉴权/配额错误）
-      return retry
-    } catch {
-      // 重试网络失败：保留原始响应（至少它带着 4xx/5xx 的可读原因）
+  if (!response.ok) {
+    const failureText = await response.text().catch(() => '')
+    if (isBenefit) {
+      // ① 带了头却失败 ⇒ 大概率是这个账号没有 benefit 包
+      try {
+        const retry = await send(false)
+        if (retry.ok) return retry
+        try { await retry.arrayBuffer() } catch { /* 丢弃 */ }
+        return retry
+      } catch {
+        // 重试网络失败：保留原始响应（至少它带着可读原因）
+      }
+    } else if (failureText.includes('002002009') || failureText.includes('not registered')) {
+      // ② 没带头且报「模型未注册」⇒ 该模型可能只在 benefit 通道注册
+      try {
+        const retry = await send(true)
+        if (retry.ok) {
+          // ⚠️ 只有**成功**才学习
+          markCodeArtsBenefitLearned(resolved.model)
+          return retry
+        }
+        try { await retry.arrayBuffer() } catch { /* 丢弃 */ }
+        return retry
+      } catch {
+        // 同上
+      }
     }
   }
 
@@ -2264,6 +2429,81 @@ export async function exchangeCodeArtsAuthorizationCode(
 }
 
 // ── 供应商实例 ──
+
+/**
+ * 从 `refresh_token`（华为 STS 下发的 JWT）里解出**真实 IAM 用户名**。
+ *
+ * ## 为什么需要它（真实缺陷，2026-12-13）
+ *
+ * 面板上两个 CodeArts 账号显示成 `hw096607406603087` / `hw030235993343877`
+ * —— 那是 IAM **主体 id**，多个账号排在一起分不清谁是谁。
+ *
+ * 依据参考项目 `codearts-identity.ts` 的实测（2026-11-12）：
+ *
+ * > 名字其实**一直在凭据里**：华为 STS 的 `refresh_token` 是 JWT，载荷带一个
+ * > **内嵌 base64 JSON** 字段 `user_profile`：
+ * > ```
+ * > { "exp": …, "type": "refreshToken",
+ * >   "user_profile": "<base64 JSON>", "client_id": "codearts-agent", … }
+ * > // 解出来的 user_profile
+ * > { "account_name": "alice", "principal_urn": "iam::…:user:alice", … }
+ * > ```
+ *
+ * 参考项目还**逐端点排除**了「调接口取名字」这条路（`/snap-manager/v1/statistics/plugin`
+ * 等都没有用户名字段）⇒ 走 JWT 是唯一可行且**零网络请求**的方式。
+ *
+ * ⚠️ 失败一律返回 `undefined`（名字只是展示信息，绝不能影响登录）。
+ */
+export function codeartsNameFromRefreshToken(refreshToken: string): string | undefined {
+  const parts = refreshToken.trim().split('.')
+  if (parts.length !== 3) return undefined
+  const payload = parts[1]
+  if (payload === undefined || payload.length === 0) return undefined
+  try {
+    // base64url → base64 → 二进制 → UTF-8
+    const b64 = payload.replace(/-/g, '+').replace(/_/g, '/')
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4)
+    const binary = atob(padded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+    const claims = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>
+
+    // `user_profile` 是**内嵌的 base64 JSON**（不是对象）—— 参考项目明确标注。
+    const profileRaw = claims.user_profile
+    let profile: Record<string, unknown> | undefined
+    if (typeof profileRaw === 'string' && profileRaw !== '') {
+      const inner = profileRaw.replace(/-/g, '+').replace(/_/g, '/')
+      const innerPadded = inner + '='.repeat((4 - (inner.length % 4)) % 4)
+      const innerBinary = atob(innerPadded)
+      const innerBytes = new Uint8Array(innerBinary.length)
+      for (let i = 0; i < innerBinary.length; i += 1) innerBytes[i] = innerBinary.charCodeAt(i)
+      profile = JSON.parse(new TextDecoder().decode(innerBytes)) as Record<string, unknown>
+    } else if (profileRaw !== null && typeof profileRaw === 'object') {
+      // 兼容「已经是对象」的形态（上游将来可能改）
+      profile = profileRaw as Record<string, unknown>
+    }
+    if (profile === undefined) return undefined
+
+    for (const key of ['account_name', 'accountName', 'user_name', 'userName']) {
+      const value = profile[key]
+      if (typeof value === 'string' && value.trim() !== '') return value.trim()
+    }
+    // 兜底：从 principal_urn 末段取（`iam::…:user:alice` → `alice`）
+    const urn = profile.principal_urn
+    if (typeof urn === 'string') {
+      const tail = urn.slice(urn.lastIndexOf(':') + 1).trim()
+      if (tail !== '') return tail
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** 读一次 CodeArts 账号展示名（纯本地解析，**不发网络请求**）。 */
+export function fetchCodeartsNickname(credential: ProviderCredential): string | undefined {
+  return codeartsNameFromRefreshToken(credential.refreshToken)
+}
 
 export const codeartsProvider: Provider = {
   /**

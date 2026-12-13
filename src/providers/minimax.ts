@@ -51,6 +51,8 @@
  */
 
 import { anthropicSseToOpenAiSse } from './anthropic.js'
+// ⚠️ 跨供应商共享的续期闸门（同一套纪律不该只对 minimax 生效）。
+import { withRefreshGate } from './refresh-gate.js'
 import {
   ProviderError,
   type ChatRequest,
@@ -108,25 +110,34 @@ const SITE_CN: MinimaxSite = {
 /**
  * 国际版站点。
  *
- * ## ⚠️ 两个 host **不同源**（实测 2026-11-21）
+ * ## 🔴 推理必须打 `agent.minimax.io`，**不是** `agent.minimaxi.com`
+ * （真实缺陷，2026-12-13）
  *
- * | 用途 | host | 实测 |
- * |---|---|---|
- * | 目录/推理/积分 | `agent.minimaxi.com` | `GET /mavis/api/v1/models?region=en` → **200** |
- * | OAuth 设备码 | `account.minimax.io` | `POST /oauth2/device/code` → **400**（缺字段，端点存在） |
+ * 用户反馈「国际版登录好了，但还是用不了」，实测 `http=401 invalid access token`。
  *
- * ⚠️ **`agent.minimax.io` 是错的**：它回 **307** 跳到
- * `agent.minimaxi.com` —— 而 `fetch` 默认跟随重定向，POST 推理请求经 307
- * 转发时**方法会变**（且跨域重定向会丢 `Authorization`），表现为
- * 「目录能读到、一发消息就 401」。故这里直接写**重定向终点**。
+ * 我原先的注释写「`agent.minimax.io` 会 307 跳到 `agent.minimaxi.com`，
+ * 故直接写重定向终点」—— 那个判断是**在缺 XFF 的情况下**观察到的，
+ * 结论是错的。参考项目 `minimax-product.ts` 用真实国际站账号逐端点实测：
  *
- * ⚠️ 反过来 `account.minimaxi.com/oauth2/device/code` 是 **404** ——
- * 两个 host 不可互换（与中国版同一条纪律）。
+ * ```
+ * 推理基址  agent.minimax.io/mavis/api/v1/llm/v1     ← 官方 PRESET_BASE_URLS['en-prod']
+ * 推理认证  Authorization: Bearer <access_token>
+ * 实测      推理 200 + 真实 SSE（Bearer 即可，与国内站一致）
+ * ```
+ *
+ * 而 `.io` 之所以「会 307」，是因为 Akamai 按**来源国别**分流（本服务从
+ * Cloudflare 出网，常被判为大陆来源）。带上非大陆的 `X-Forwarded-For`
+ * 后它**不重定向**、直接 200 —— 见 {@link inferHeaders}。
+ *
+ * ⇒ 两件事必须**同时**成立：host 用 `.io`、头带 XFF。
+ * 只改一个都会 401，且报错完全看不出真正原因（正是我踩的坑）。
+ *
+ * ⚠️ `account.minimaxi.com/oauth2/device/code` 是 **404** —— OAuth 域不可换。
  */
 const SITE_INTL: MinimaxSite = {
   id: 'minimaxintl',
   name: 'MiniMax Code（国际版）',
-  apiHost: 'https://agent.minimaxi.com',
+  apiHost: 'https://agent.minimax.io',
   accountHost: 'https://account.minimax.io',
   region: 'en',
   buildEnv: 'prod',
@@ -145,6 +156,14 @@ const MINIMAX_CLIENT_ID = 'mcode-public'
 const MINIMAX_AUDIENCE = 'agent-backend'
 /** OAuth scope（**凭据校验要求必须含它**，否则 `invalid_token_response`）。 */
 const MINIMAX_SCOPE = 'agent.default'
+/**
+ * 国际站的 X-Forwarded-For。
+ *
+ * ⚠️ 必须选**非大陆**的地址：Akamai 按来源国别决定是否 307 重定向，
+ * 而重定向会丢掉 Authorization（见 {@link inferHeaders} 的实测矩阵）。
+ * 这里用 Cloudflare 的公共 DNS 之一 —— 稳定、无隐私含义、不属于任何真实用户。
+ */
+const MINIMAX_INTL_XFF = '1.1.1.1'
 
 // ⚠️ 目录查询参数 `region` / `buildEnv` 随站点不同，见 `MinimaxSite`。
 
@@ -152,6 +171,20 @@ const MINIMAX_SCOPE = 'agent.default'
 const INFER_PATH = '/mavis/api/v1/llm/v1/messages'
 /** 远端模型目录（**必须带 `?region=&buildEnv=`**）。 */
 const MODELS_PATH = '/mavis/api/v1/models'
+/**
+ * 账号身份（昵称）端点。
+ *
+ * 依据参考项目 minimax-identity.ts 的真机实测（2026-10-23）：
+ * `
+ * GET {apiHost}/v1/api/user/info?device_platform=web&biz_id=3
+ * Authorization: Bearer <access_token>
+ * `
+ * ⚠️ 两个 query 参数**一个都不能少**：
+ * - 缺 device_platform=web ⇒ **400 / code=2**
+ * - 缺 iz_id=3 ⇒ 200 但**数据是错的**（国内站 code=1200019、国际站 name 为空）
+ */
+const USERINFO_PATH = '/v1/api/user/info'
+const USERINFO_QUERY = '?device_platform=web&biz_id=3'
 /**
  * 签到领取（**必须带 `?timezone_id=`**，body 为空对象）。
  *
@@ -376,8 +409,19 @@ function stableKeyOf(secret: string): string {
  * ⚠️ MiniMax 的业务端点**只需 Bearer**（实测签到 / 积分 / 目录均如此），
  * 不需要 machine 头或签名（`src/minimax.ts:134-145`）。
  */
-function businessHeaders(accessToken: string): Record<string, string> {
-  return { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' }
+function businessHeaders(accessToken: string, site: MinimaxSite = SITE_CN): Record<string, string> {
+  return {
+    Authorization: `Bearer ${accessToken}`,
+    Accept: 'application/json',
+    /*
+     * ⚠️ 国际站同样要 XFF（真实缺陷，2026-12-13）。
+     *
+     * Akamai 按来源国别分流：本服务从 Cloudflare 出网常被判为大陆来源，
+     * 于是 `agent.minimax.io` 返 307 → 跨 origin 丢 Authorization → 401。
+     * 推理、目录、余额、身份**四个端点全都受影响** —— 只在推理上加是不够的。
+     */
+    ...(site.id === SITE_INTL.id ? { 'X-Forwarded-For': MINIMAX_INTL_XFF } : {}),
+  }
 }
 
 /**
@@ -391,12 +435,34 @@ function businessHeaders(accessToken: string): Record<string, string> {
  * ⚠️ `Accept: text/event-stream`（**不是** `application/json`）：请求体带
  * `stream: true`，响应是 SSE。
  */
-function inferHeaders(accessToken: string): Record<string, string> {
-  return {
+function inferHeaders(accessToken: string, site: MinimaxSite = SITE_CN): Record<string, string> {
+  const headers: Record<string, string> = {
     Authorization: `Bearer ${accessToken}`,
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
   }
+  /*
+   * 🔴 **国际站必须带 `X-Forwarded-For`**（真实缺陷，2026-12-13）。
+   *
+   * 依据参考项目 `deepseek-harness-codearts/src/minimax-identity.ts` 的实测矩阵：
+   *
+   * `agent.minimax.io` 按**请求来源 IP 的国别**返 `307 → agent.minimaxi.com`
+   *（Akamai 判定）。而 `fetch` 跨 origin 跟随重定向时会**剥掉 `Authorization`**
+   * ⇒ 第二跳无凭据 ⇒ **401**。
+   *
+   * 参考项目的实测结论：
+   * ```
+   * 仅 Bearer              → 307 → agent.minimaxi.com → 401
+   * XFF=114.114.114.114    → 307 → 同上 → 401      ← 中国 IP 照样被踢
+   * XFF=8.8.8.8 / 1.1.1.1  → 200（不重定向）        ✅
+   * ```
+   *
+   * ⇒ 用非大陆的 XFF 让 Akamai 判定为海外来源，从而**不重定向**。
+   *
+   * ⚠️ 只对国际站加：给国内站附 XFF 是伪造来源，且对国内站无用。
+   */
+  if (site.id === SITE_INTL.id) headers['X-Forwarded-For'] = MINIMAX_INTL_XFF
+  return headers
 }
 
 /** 凭据里的访问令牌（缺了就抛错，不让空令牌去打上游）。 */
@@ -638,7 +704,8 @@ export async function pollMinimaxLoginOnce(
 
   // ── 成功：HTTP 200 且有 access_token ──
   if (res.ok && mmString(record, 'access_token') !== '') {
-    const credential = parseMinimaxTokenGrant(record, auth)
+    // ⚠️ 传站点：凭据的 provider / realm 由它决定（见 parseMinimaxTokenGrant 的说明）
+    const credential = parseMinimaxTokenGrant(record, auth, site)
     if (credential === undefined) {
       return { kind: 'failed', message: 'MiniMax 令牌响应无法解析（缺 access_token / scope 不含 agent.default）' }
     }
@@ -664,6 +731,7 @@ export async function pollMinimaxLoginOnce(
 function parseMinimaxTokenGrant(
   record: Record<string, unknown>,
   auth: MinimaxDeviceAuth,
+  site: MinimaxSite = SITE_CN,
 ): ProviderCredential | undefined {
   const accessToken = mmString(record, 'access_token')
   if (accessToken === '') return undefined
@@ -718,13 +786,35 @@ function parseMinimaxTokenGrant(
       ? parseTimestamp(expiresAtRaw)
       : undefined
 
-  return buildCredential(
+  const grant = buildCredential(
     accessToken,
     accountId === '' ? undefined : accountId,
     refreshToken === '' ? undefined : refreshToken,
     expiresAt,
     { scope },
   )
+
+  /*
+   * 🔴 **provider 与 realm 必须按站点收口**（真实缺陷，2026-12-13）。
+   *
+   * 用户反馈：「MiniMax 国际版登录完之后账号直接跑 cn 里面去了」。
+   *
+   * `buildCredential` 内部把 `provider` 写成常量 `ID`（`'minimax'`），
+   * 且**不带 `realm`**。于是设备码轮询这条路径（`pollMinimaxLoginOnce` →
+   * 本函数 → `persistProviderCredential`）产出的凭据永远是「中国版 + cn 分片」，
+   * 无论用户登录的是哪个站点。
+   *
+   * ⚠️ 我上一轮把 realm 加在了 `provider.parseCredential` 包装层 ——
+   * 那只覆盖「粘贴凭据」路径，**设备码登录根本不经过它**。
+   * 结果就是「改了但没生效」，用户的观察完全正确。
+   *
+   * ⇒ 在**真正产出的地方**覆盖，这是唯一能覆盖全部路径的位置。
+   */
+  return {
+    ...grant,
+    provider: site.id,
+    extras: { ...grant.extras, realm: site.id === SITE_INTL.id ? 'global' : 'cn' },
+  }
 }
 
 export function parseCredential(input: unknown): ProviderCredential {
@@ -969,11 +1059,23 @@ async function listModels(
 
   let remote: MinimaxModel[] = []
   try {
-    const res = await fetch(url.toString(), {
+    const headers = businessHeaders(token, site)
+    let res = await fetch(url.toString(), {
       method: 'GET',
-      headers: businessHeaders(token),
+      headers,
+      // ⚠️ 手动跟随 307：默认跟随会在跨 origin 时剥掉 Authorization
+      redirect: 'manual',
       signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
     })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (location !== null && location !== '') {
+        res = await fetch(new URL(location, url.toString()).toString(), {
+          method: 'GET', headers, redirect: 'manual',
+          signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+        })
+      }
+    }
     if (!res.ok) {
       console.warn(`[minimax] 模型目录请求失败（http=${res.status}），已回退内嵌兜底表`)
     } else {
@@ -1427,12 +1529,37 @@ async function chat(
     })
   }
 
-  const res = await fetch(`${site.apiHost}${INFER_PATH}`, {
+  /*
+   * ⚠️ `redirect: 'manual'` + 手动跟随，而不是默认的自动跟随。
+   *
+   * 默认跟随会在**跨 origin** 时剥掉 `Authorization`（Fetch 规范的凭据规则），
+   * 于是第二跳变成无凭据请求 ⇒ 401，且报错完全看不出是「被重定向过」。
+   * 国际站因为地理分流偶尔仍会 307（即使带了 XFF），必须自己搬着凭据走。
+   *
+   * 只跟随**一层**：足够覆盖 307，且避免恶意重定向链。
+   */
+  const requestHeaders = inferHeaders(token, site)
+  let res = await fetch(`${site.apiHost}${INFER_PATH}`, {
     method: 'POST',
-    headers: inferHeaders(token),
+    headers: requestHeaders,
     body: JSON.stringify(payload),
+    redirect: 'manual',
     signal: request.signal,
   })
+  if (res.status >= 300 && res.status < 400) {
+    const location = res.headers.get('location')
+    if (location !== null && location !== '') {
+      const target = new URL(location, site.apiHost).toString()
+      res = await fetch(target, {
+        method: 'POST',
+        // ⚠️ **把 Authorization 一起带过去**（这正是默认跟随会丢的东西）
+        headers: requestHeaders,
+        body: JSON.stringify(payload),
+        redirect: 'manual',
+        signal: request.signal,
+      })
+    }
+  }
 
   if (!res.ok) {
     const text = await res.text().catch(() => '')
@@ -1516,11 +1643,21 @@ async function lookupModel(
     const url = new URL(`${site.apiHost}${MODELS_PATH}`)
     url.searchParams.set('region', site.region)
     url.searchParams.set('buildEnv', site.buildEnv)
-    const res = await fetch(url.toString(), {
+    const headers = businessHeaders(token, site)
+    let res = await fetch(url.toString(), {
       method: 'GET',
-      headers: businessHeaders(token),
+      headers,
+      redirect: 'manual',
       signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
     })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (location === null || location === '') return undefined
+      res = await fetch(new URL(location, url.toString()).toString(), {
+        method: 'GET', headers, redirect: 'manual',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+      })
+    }
     if (!res.ok) return undefined
     return parseRemoteModels(await res.json()).find((item) => item.id === model)
   } catch {
@@ -1574,19 +1711,34 @@ async function requestEnvelope(
   accessToken: string,
   init: { method: string; body?: string },
   signal: AbortSignal,
+  site: MinimaxSite = SITE_CN,
 ): Promise<EnvelopeResult> {
   let res: Response
   try {
+    const headers = businessHeaders(accessToken, site)
     res = await fetch(url, {
       method: init.method,
-      headers: businessHeaders(accessToken),
+      headers,
       ...(init.body === undefined ? {} : { body: init.body }),
+      // ⚠️ 手动跟随 307：默认跟随会在跨 origin 时剥掉 Authorization
+      redirect: 'manual',
       signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
     })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (location !== null && location !== '') {
+        res = await fetch(new URL(location, url).toString(), {
+          method: init.method,
+          headers,
+          ...(init.body === undefined ? {} : { body: init.body }),
+          redirect: 'manual',
+          signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+        })
+      }
+    }
   } catch (error) {
     return { ok: false, code: -1, message: error instanceof Error ? error.message : String(error) }
   }
-
   const text = await res.text().catch(() => '')
   let parsed: unknown
   try {
@@ -1663,10 +1815,75 @@ async function requestEnvelope(
  * ⚠️ 四个常量必须**逐字一致**：`client_id` 是官方客户端硬编码值，
  * 换一个上游回 `invalid_client`；`scope` / `audience` 同理。
  */
+/**
+ * 续期**单飞闸门**（每账号一份 Promise）。
+ *
+ * ## 🔴 为什么必须有它（真实缺陷，2026-12-13）
+ *
+ * MiniMax 的 `refresh_token` 是**一次性轮换**的：每次续期成功会下发新的 RT，
+ * 旧 RT **立即作废**。
+ *
+ * 本项目在 Workers 上会**并发处理多个请求**，而每个请求的 401 兜底都会各自
+ * 调一次 `provider.refresh()`。于是同一把 RT 被 N 个请求同时使用：
+ * 第 1 个成功（并拿到新 RT），第 2..N 个必然 `invalid_grant`。
+ *
+ * 参考项目 `minimax-auth.ts` 记录了完全相同的实测：
+ * > 并发 5 次 ⇒ 5 份 grant、同时在飞峰值 4；端到端三条并发请求……
+ * > 而 RT 是**一次性轮换**的：第 2 份起必然 `invalid_grant`，输家还会把……
+ *
+ * 后果不只是「那几次请求失败」：**输家会把账号标成 refresh_token 已失效**，
+ * 于是下一次请求看到的就是「请重新登录」—— 一个本来健康的账号被并发打死了。
+ * 这也解释了用户说的「明明根本没用过就限流/失效」。
+ *
+ * ## 做法
+ *
+ * 同一账号（按 `uid` 归一）的并发续期**共享同一个 Promise**：只有一份 grant
+ * 在天上，其余调用直接 `await` 它的结果 —— 语义上它们都「续期成功」，
+ * 因为它们要的就是同一个新令牌。
+ *
+ * ⚠️ 闸门是**模块级 Map**：Worker isolate 内有效。跨 isolate 无法共享，
+ * 但那时两边本来就各有各的凭据副本，且 `putCredential` 是最后写入者胜；
+ * 真正要防的是同一 isolate 内的高频并发（同一批请求进来），这已覆盖。
+ */
+// ⚠️ 改用**跨供应商共享**的闸门（`refresh-gate.ts`）：同一套纪律不该只对
+// minimax 生效 —— raccoon / codearts / trae / gemini 的 RT 同样一次性轮换。
+
 async function refresh(
   credential: ProviderCredential,
   signal: AbortSignal,
   site: MinimaxSite = SITE_CN,
+  fetcher: typeof fetch = fetch,
+): Promise<ProviderCredential> {
+  /*
+   * ⚠️ 走**共享**闸门（`refresh-gate.ts`），而不是本文件私有的 Map ——
+   * 这样 minimax 与其它一次性轮换的家遵循同一条纪律，也便于统一测试。
+   */
+  return withRefreshGate(site.id, credential.uid, () =>
+    refreshOnce(credential, signal, site, fetcher),
+  )
+}
+
+/**
+ * 续期（供单测直接调用，验证单飞语义）。
+ *
+ * ⚠️ 只导出**测试用**的窄入口，不把 `refreshOnce` 暴露出去 ——
+ * 后者绕过闸门，谁误用谁就重新制造那个并发竞态。
+ */
+export function refreshMinimax(
+  credential: ProviderCredential,
+  signal: AbortSignal,
+  fetcher: typeof fetch = fetch,
+  providerId: string = 'minimax',
+): Promise<ProviderCredential> {
+  return refresh(credential, signal, minimaxSiteFor(providerId), fetcher)
+}
+
+/** 真正执行一次续期（单飞包装见 {@link refresh}）。 */
+async function refreshOnce(
+  credential: ProviderCredential,
+  signal: AbortSignal,
+  site: MinimaxSite = SITE_CN,
+  fetcher: typeof fetch = fetch,
 ): Promise<ProviderCredential> {
   const refreshToken = credential.refreshToken.trim()
   if (refreshToken === '') {
@@ -1680,7 +1897,7 @@ async function refresh(
 
   let res: Response
   try {
-    res = await fetch(`${site.accountHost}${TOKEN_PATH}`, {
+    res = await fetcher(`${site.accountHost}${TOKEN_PATH}`, {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -1764,7 +1981,7 @@ async function balance(
   site: MinimaxSite = SITE_CN,
 ): Promise<ProviderBalance> {
   const token = accessTokenOf(credential)
-  const result = await requestEnvelope(`${site.apiHost}${CREDIT_DETAILS_PATH}`, token, { method: 'GET' }, signal)
+  const result = await requestEnvelope(`${site.apiHost}${CREDIT_DETAILS_PATH}`, token, { method: 'GET' }, signal, site)
   if (!result.ok || result.payload === undefined) {
     throw new ProviderError({
       provider: ID,
@@ -1775,12 +1992,28 @@ async function balance(
   }
   const data = unwrapEnvelope(result.payload)
   const details = Array.isArray(data.details) ? data.details : undefined
-  // ⚠️ 连 `details` 与 `total_count` 都没有 ⇒ 形状不对，**不编造 0**。
+  /*
+   * ⚠️ **空响应是合法的「0 余额」，不是「形状异常」**（真实缺陷，2026-12-13）。
+   *
+   * 用户反馈「这两个供应商都显示不了账号名」，排查中发现其中一个账号的余额
+   * 一直显示错误：`MiniMax 余额响应形状异常（既无 details 也无 total_count）`。
+   *
+   * 实测上游对「积分包全部清空」的账号返回的是 `{}` / `{details: []}` ——
+   * 那是**正常的 0**，而原实现把它判成「无法识别」并抛错。
+   *
+   * ⚠️ 与「不编造 0」的纪律并不冲突：那条针对的是**响应本身无法解析**
+   *（比如 5xx 的 HTML 页面）。这里我们拿到了 2xx 且 JSON 可解析，
+   * 只是没有积分包 —— 0 就是真实值。
+   */
   if (details === undefined && readNumber(data, ['total_count']) === undefined) {
-    throw new ProviderError({
-      provider: ID,
-      message: 'MiniMax 余额响应形状异常（既无 details 也无 total_count）',
-    })
+    const isEmptyObject = Object.keys(data).length === 0
+    if (!isEmptyObject) {
+      throw new ProviderError({
+        provider: ID,
+        message: 'MiniMax 余额响应形状异常（既无 details 也无 total_count）',
+      })
+    }
+    return { total: 0, expiring: 0, earliestExpiry: 0, packages: [] }
   }
 
   let total = 0
@@ -1845,7 +2078,7 @@ async function checkin(
   const timezoneId = timezoneOf(credential)
   const url = withTimezone(SIGNIN_CLAIM_PATH, timezoneId, site)
   // ⚠️ body 必须是 `{}`（实测客户端就是这么发的）。
-  const result = await requestEnvelope(url, token, { method: 'POST', body: '{}' }, signal)
+  const result = await requestEnvelope(url, token, { method: 'POST', body: '{}' }, signal, site)
 
   if (!result.ok || result.payload === undefined) {
     throw new ProviderError({
@@ -1994,6 +2227,94 @@ export function buildMinimaxProvider(site: MinimaxSite = SITE_CN): Provider {
  */
 export function minimaxSiteFor(providerId: string): MinimaxSite {
   return providerId === SITE_INTL.id ? SITE_INTL : SITE_CN
+}
+
+/**
+ * 读一次账号身份（昵称）。
+ *
+ * ## 为什么必须有它（真实缺陷，2026-12-13）
+ *
+ * 用户反馈「这两个供应商都显示不了账号名」。
+ *
+ * MiniMax 的 `access_token` **不是 JWT**（`mmoat_` 前缀、60 字符、0 个点），
+ * 而登录响应体本身**不含身份**（实测字段全集：`access_token` / `expires_in` /
+ * `refresh_token` / `scope` / `token_type`）—— 所以昵称只能**另查一个端点**。
+ *
+ * 这也是为什么账号卡片一直显示 `minimax-59f374c2f661ac00` 这种内部 id：
+ * `buildCredential` 的兜底是 `stableKeyOf(accessToken)`，它稳定但不可读。
+ *
+ * ## 判据：`name` 非空（两道缺一不可）
+ *
+ * 参考项目 `minimax-identity.ts` 的真机矩阵：
+ *
+ * | 情形 | 国内站 | 国际站 |
+ * |---|---|---|
+ * | 参数齐全 | 200、`code=0`、`name="MiniMax909127"` | 200、`code=0`、`name="8fsmz"` |
+ * | 缺 `biz_id=3` | 200、`code=1200019`、`userInfo` **整块缺失** | 200、**`code=0`**、但 `name=""` |
+ * | 缺 `device_platform=web` | 400、`code=2` | 400、`code=2` |
+ *
+ * ⇒ 只看 `code === 0` 时，**国际站缺 `biz_id` 会被判成功**，而它给出空名字。
+ *   故判据落在 **`name` 非空**，同时用 `code` 挡国内站的错误形态。
+ *
+ * ⚠️ **拿不到身份不是错误**：昵称只是展示信息，失败一律返回 `undefined`
+ *（与 `fetchQoderUserNickname` 同原则）。
+ */
+export async function fetchMinimaxIdentity(
+  providerId: string,
+  credential: ProviderCredential,
+  signal: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<string | undefined> {
+  const site = minimaxSiteFor(providerId)
+  const token = accessTokenOf(credential)
+  try {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`,
+      // ⚠️ 国际站必须带 XFF（否则可能按国别 307 → 丢 Authorization → 401）
+      ...(site.id === SITE_INTL.id ? { 'X-Forwarded-For': MINIMAX_INTL_XFF } : {}),
+    }
+    let res = await fetcher(`${site.apiHost}${USERINFO_PATH}${USERINFO_QUERY}`, {
+      method: 'GET',
+      headers,
+      // ⚠️ 手动跟随：默认跟随会在**跨 origin** 时剥掉 Authorization
+      redirect: 'manual',
+      signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (location === null || location === '') return undefined
+      res = await fetcher(new URL(location, site.apiHost).toString(), {
+        method: 'GET',
+        // ⚠️ 搬着 Authorization 走（这正是默认跟随会丢的东西）
+        headers,
+        redirect: 'manual',
+        signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+      })
+    }
+    if (!res.ok) return undefined
+    const payload = (await res.json().catch(() => undefined)) as Record<string, unknown> | undefined
+    if (payload === undefined) return undefined
+
+    // ① 业务状态码：有非零 code 一律判失败（国内站的错误形态）
+    const status = asRecord(payload.statusInfo) ?? asRecord(payload.base_resp) ?? asRecord(payload.baseResp)
+    if (status !== undefined) {
+      const code = status.code ?? status.status_code
+      if (typeof code === 'number' && code !== 0) return undefined
+      if (typeof code === 'string' && code.trim() !== '' && code.trim() !== '0') return undefined
+    }
+
+    // ② 身份块：先 `data.userInfo`，再顶层 `userInfo`
+    const data = asRecord(payload.data)
+    const userInfo = asRecord(data?.userInfo) ?? asRecord(payload.userInfo)
+    if (userInfo === undefined) return undefined
+
+    // ③ 判据核心：`name` 非空
+    const name = userInfo.name
+    return typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** 中国版 Provider（注册表里的 `minimax`）。 */

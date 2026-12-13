@@ -554,6 +554,21 @@ async function persistProviderCredential(
       if (enriched.nickname !== credential.nickname || enriched.uid !== credential.uid) {
         finalCredential = { ...credential, nickname: enriched.nickname }
       }
+    } else if (providerId === 'minimax' || providerId === 'minimaxintl') {
+      /*
+       * 🔴 MiniMax 的昵称要**另查端点**（真实缺陷，2026-12-13）。
+       *
+       * 登录响应只有 access_token / expires_in / refresh_token / scope / token_type，
+       * **不含身份**；而 access_token 又不是 JWT ⇒ 解不出 sub。
+       * 于是昵称一直停留在 `stableKeyOf(accessToken)`（`minimax-59f3…` 这种）。
+       *
+       * 端点与判据见 `fetchMinimaxIdentity` 的说明（参考项目真机实测）。
+       */
+      const { fetchMinimaxIdentity } = await import('./providers/minimax.js')
+      const name = await fetchMinimaxIdentity(providerId, credential, AbortSignal.timeout(10_000))
+      if (name !== undefined && name.trim() !== '') {
+        finalCredential = { ...credential, nickname: name.trim() }
+      }
     }
   } catch (error) {
     console.warn(
@@ -4107,7 +4122,20 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const results: Array<{ uid: string, from: string, to: string, ok: boolean }> = []
     for (const account of refillAccounts) {
       const pid = account.provider ?? ''
-      if (pid !== 'qoder' && pid !== 'qodercn' && pid !== 'raccoon') continue
+      /*
+       * ⚠️ 名单必须覆盖**所有**能读到真名的供应商（真实缺陷，2026-12-13）。
+       *
+       * 原先只有 qoder / qodercn / raccoon / minimax / minimaxintl ——
+       * `zcode` 与 `codearts` 根本不在范围内，所以点「回填」对它们的
+       * `vahkgvl6` / `hw096607406603087` 这类名字**毫无作用**。
+       *
+       * ⚠️ 与 `persistProviderCredential` 里的补全分支**必须同步**：
+       * 两处名单分叉会产生「新登录能补、老账号补不了」这种半修状态。
+       */
+      const REFILLABLE = [
+        'qoder', 'qodercn', 'raccoon', 'minimax', 'minimaxintl', 'zcode', 'codearts',
+      ]
+      if (!REFILLABLE.includes(pid)) continue
       try {
         const cred = (await (refillPool.getCredential(account.uid) as Promise<unknown>)) as
           | ProviderCredential
@@ -4117,10 +4145,17 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         if (pid === 'qoder' || pid === 'qodercn') {
           const { fetchQoderUserNickname } = await import('./providers/qoder.js')
           name = await fetchQoderUserNickname(pid, cred, AbortSignal.timeout(10_000))
-        } else {
+        } else if (pid === 'raccoon') {
           const { enrichRaccoonCredential } = await import('./providers/raccoon.js')
           const enriched = await enrichRaccoonCredential(cred, AbortSignal.timeout(10_000))
           if (enriched.nickname !== cred.nickname) name = enriched.nickname
+        } else if (pid === 'codearts') {
+          // ⚠️ 纯本地解析 refresh_token（JWT），不发网络请求
+          const { fetchCodeartsNickname } = await import('./providers/codearts.js')
+          name = fetchCodeartsNickname(cred)
+        } else {
+          const { fetchMinimaxIdentity } = await import('./providers/minimax.js')
+          name = await fetchMinimaxIdentity(pid, cred, AbortSignal.timeout(10_000))
         }
         const target = (name ?? '').trim()
         if (target === '' || target === account.nickname) {
